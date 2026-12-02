@@ -20,23 +20,33 @@ import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 
 import org.eclipse.paho.client.mqttv3.IMqttActionListener;
 import org.eclipse.paho.client.mqttv3.IMqttAsyncClient;
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken;
+import org.eclipse.paho.client.mqttv3.IMqttToken;
+import org.eclipse.paho.client.mqttv3.MqttCallback;
+import org.eclipse.paho.client.mqttv3.MqttCallbackExtended;
 import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.eclipse.paho.client.mqttv3.internal.wire.MqttWireMessage;
@@ -99,6 +109,12 @@ public class TahuClientPublishBufferTest {
 	@AfterMethod
 	public void tearDown() throws Exception {
 		if (tahuClient != null) {
+			// Any test that reached connectComplete() started a monitor, whether or not it stopped it itself
+			Object monitorThread = get(tahuClient, "connectionMonitorThread");
+			stopConnectionMonitor();
+			Assert.assertFalse(monitorThread != null && ((Thread) monitorThread).isAlive(),
+					"The ConnectionMonitor thread outlived its test");
+
 			/*
 			 * Bounded, because the shutdown needs publishOrderLock and a deadlock regression is exactly the state
 			 * where nobody can have it. Left unbounded, a client wedged that way would hang the JVM here and the
@@ -750,6 +766,279 @@ public class TahuClientPublishBufferTest {
 		Assert.assertEquals(tahuClient.getPublishBufferDepth(), 0);
 		Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
 				"No message queued before the disconnect may reach the MQTT server on the next session");
+	}
+
+	/**
+	 * A lost session must not leave its drain thread behind.
+	 *
+	 * disconnect() used to be the only thing that stopped the drain, so an application that replaced a client whose
+	 * connection had been lost - building a new client rather than disconnecting the old one - orphaned one parked
+	 * drain thread per lost session, each holding its TahuClient from garbage collection. Against a server that
+	 * dropped every session that grew without bound until the process ran out of threads.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void lostSessionStopsItsDrainThread() throws Exception {
+		wire(0, 8);
+		Object drain = get(tahuClient, "publishBufferDrain");
+		Thread drainThread = (Thread) get(tahuClient, "publishBufferDrainThread");
+		bindDrain(drain, fakeClient);
+		for (int i = 0; i < 3; i++) {
+			tahuClient.publish("topic/queued-" + i, "x".getBytes(), 1, false);
+		}
+		Assert.assertEquals(tahuClient.getPublishBufferDepth(), 3, "Precondition: the messages are queued");
+
+		fakeClient.markDisconnected();
+		// Without the client, as the TRACE dump in connectionLost() needs a real Paho session. The drain is matched
+		// to the lost session through its callback, not through this field.
+		set(tahuClient, "client", null);
+		newSessionCallback(fakeClient).connectionLost(new Exception("connection closed by the server"));
+
+		Assert.assertNull(get(tahuClient, "publishBufferDrain"), "The lost session's drain must be stopped");
+		Assert.assertNull(get(tahuClient, "publishBufferDrainThread"), "The drain thread reference must be cleared");
+		drainThread.join(2000);
+		Assert.assertFalse(drainThread.isAlive(), "The drain thread itself must exit, not just be forgotten");
+		Assert.assertEquals(tahuClient.getPublishBufferDepth(), 0, "Nothing may be left queued for a dead session");
+		Assert.assertEquals(tahuClient.getPublishBufferDiscardedMessageCount(), 3,
+				"The discarded messages must be counted - publish() told their callers they were queued");
+		Assert.assertEquals(callback.connectionLostCount.get(), 1,
+				"The application must still be told the connection was lost");
+	}
+
+	/**
+	 * A connectionLost() from an older session must not stop the drain a newer session is using.
+	 *
+	 * The callback can arrive late - a reconnect can already have built the next session and started its drain by the
+	 * time the old client reports. Stopping that drain would leave the live session unable to buffer at all.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void lateConnectionLostFromAnOlderSessionLeavesTheNewDrainRunning() throws Exception {
+		wire(4, 8);
+		bindDrain(get(tahuClient, "publishBufferDrain"), fakeClient);
+
+		// Stand in for the next connect(): the old drain is stopped and a new one is started for a new client
+		invoke(tahuClient, "shutdownPublishBufferDrainThread");
+		FakeMqttClient nextSession = new FakeMqttClient();
+		set(tahuClient, "client", nextSession);
+		startDrain();
+		Object newDrain = get(tahuClient, "publishBufferDrain");
+		bindDrain(newDrain, nextSession);
+
+		fakeClient.markDisconnected();
+		// Without the client, as the TRACE dump in connectionLost() needs a real Paho session
+		set(tahuClient, "client", null);
+		newSessionCallback(fakeClient).connectionLost(new Exception("late report from the old session"));
+		set(tahuClient, "client", nextSession);
+
+		Assert.assertSame(get(tahuClient, "publishBufferDrain"), newDrain,
+				"A loss reported by an older session must not stop the current session's drain");
+		Assert.assertTrue(((Thread) get(tahuClient, "publishBufferDrainThread")).isAlive(),
+				"The current session's drain thread must still be running");
+	}
+
+	/**
+	 * A drain stopped between its start and its bind must not be bound - otherwise a newer session's drain would be
+	 * recorded against the older client, and that session's loss would no longer stop it.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aStoppedDrainIsNotBoundToItsSession() throws Exception {
+		wire(4, 8);
+		Object staleDrain = get(tahuClient, "publishBufferDrain");
+		invoke(tahuClient, "shutdownPublishBufferDrainThread");
+		startDrain();
+
+		bindDrain(staleDrain, fakeClient);
+
+		Assert.assertNull(get(tahuClient, "publishBufferDrainSession"),
+				"A drain that is no longer running must not be bound to anything");
+	}
+
+	/**
+	 * A drain reused by the next session must not still answer to the previous one. Otherwise a late connectionLost()
+	 * from the old session, landing between the reuse and the bind, stops it - the bind is then skipped and the new
+	 * session has no drain, so every publish it would buffer is refused.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aReusedDrainIsNotStoppedByItsPreviousSessionsLoss() throws Exception {
+		wire(4, 8);
+		Object drain = get(tahuClient, "publishBufferDrain");
+		bindDrain(drain, fakeClient);
+
+		// The next connect() reuses the running drain rather than starting another
+		Assert.assertSame(invoke(tahuClient, "startPublishBufferDrainThread"), drain,
+				"Precondition: the running drain is reused");
+
+		fakeClient.markDisconnected();
+		// Without the client, as the TRACE dump in connectionLost() needs a real Paho session
+		set(tahuClient, "client", null);
+		newSessionCallback(fakeClient).connectionLost(new Exception("late report from the previous session"));
+
+		FakeMqttClient nextSession = new FakeMqttClient();
+		set(tahuClient, "client", nextSession);
+		bindDrain(drain, nextSession);
+
+		Assert.assertSame(get(tahuClient, "publishBufferDrain"), drain,
+				"The previous session's loss must not stop a drain the next session has reused");
+		Assert.assertSame(get(tahuClient, "publishBufferDrainSession"), nextSession,
+				"The reused drain must be bound to the next session");
+	}
+
+	/**
+	 * A session lost while its ConnectRunnable retry loop is still running keeps its drain.
+	 *
+	 * The loop reconnects that same Paho client rather than building a new one, and nothing else starts a drain for
+	 * it. Stopped here, the reconnected session would refuse every publish it needed to buffer until the next
+	 * connect() - a server that drops each session shortly after it connects lands the loss inside the loop's
+	 * retry-interval sleep.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aSessionItsRetryLoopWillReconnectKeepsItsDrainWhenLost() throws Exception {
+		wire(0, 8);
+		Object drain = get(tahuClient, "publishBufferDrain");
+		bindDrain(drain, fakeClient);
+		set(tahuClient, "retryLoopSession", fakeClient);
+
+		fakeClient.markDisconnected();
+		// Without the client, as the TRACE dump in connectionLost() needs a real Paho session
+		set(tahuClient, "client", null);
+		newSessionCallback(fakeClient).connectionLost(new Exception("dropped while the retry loop sleeps"));
+
+		// The loop reconnects the same client
+		set(tahuClient, "client", fakeClient);
+		fakeClient.markConnected();
+		tahuClient.publish("topic/after-reconnect", "x".getBytes(), 1, false);
+
+		Assert.assertSame(get(tahuClient, "publishBufferDrain"), drain,
+				"A loss the retry loop will reconnect from must not stop the drain");
+		Assert.assertSame(get(tahuClient, "publishBufferDrainSession"), fakeClient,
+				"The drain must still be bound to the session the loop reconnects");
+		Assert.assertEquals(tahuClient.getPublishBufferDepth(), 1,
+				"The reconnected session must still be able to buffer a publish");
+		Assert.assertEquals(callback.connectionLostCount.get(), 1,
+				"The application must still be told the connection was lost");
+	}
+
+	/**
+	 * The production wiring, through a real connect(): the session's Paho client carries a SessionCallback, the drain
+	 * is bound to that client, and a session the retry loop gives up on does not keep its drain.
+	 *
+	 * The other session tests build the callback and bind the drain by hand, so on their own they would stay green if
+	 * connect() stopped installing either. The connect reaches a real socket, refused since nothing is listening on
+	 * it, so the retry loop is still running when the assertions are made.
+	 */
+	@Test(
+			timeOut = 15000)
+	public void connectWiresTheSessionCallbackAndDrainToTheSessionItBuilds() throws Exception {
+		TahuClient client = newTahuClientOnAClosedPort("test-client-wiring");
+		client.connect();
+
+		// Kept from the check itself: between attempts the retry loop clears the field and builds a new session
+		AtomicReference<TahuMqttAsyncClient> wired = new AtomicReference<>();
+		awaitTrue(() -> {
+			try {
+				TahuMqttAsyncClient session = (TahuMqttAsyncClient) get(client, "client");
+				if (session != null && get(client, "publishBufferDrainSession") == session
+						&& get(client, "retryLoopSession") == session) {
+					wired.set(session);
+					return true;
+				}
+				return false;
+			} catch (Exception e) {
+				throw new IllegalStateException(e);
+			}
+		}, "connect() must build a session, bind the drain to it and retry it");
+		TahuMqttAsyncClient session = wired.get();
+		Thread drainThread = (Thread) get(client, "publishBufferDrainThread");
+		try {
+			Object installed = get(session, "mqttCallback");
+			Assert.assertEquals(installed.getClass().getName(), TahuClient.class.getName() + "$SessionCallback",
+					"The session's Paho client must report through a SessionCallback bound to it");
+
+			// Lost while the loop is still retrying it: the drain stays
+			((MqttCallback) installed).connectionLost(new Exception("lost while the retry loop runs"));
+			Assert.assertTrue(drainThread.isAlive(), "A session the loop is still retrying must keep its drain");
+
+			// The loop gives up: the drain goes with it
+			invoke(get(client, "connectRunnable"), "stopConnectAttempts");
+			((Thread) get(client, "connectRunnableThread")).interrupt();
+			drainThread.join(3000);
+			Assert.assertFalse(drainThread.isAlive(), "A session the retry loop gave up on must not keep its drain");
+			Assert.assertNull(get(client, "retryLoopSession"), "The loop must clear its session as it exits");
+		} finally {
+			stopRetryingAndClose(client);
+		}
+	}
+
+	/**
+	 * The SessionCallback wraps every Paho callback, so a dropped forward would break BIRTH, delivery or message
+	 * handling with nothing else failing. Each callback must reach the delegate once, with its arguments, and a
+	 * plain MqttCallback delegate - which has no connectComplete() - must be tolerated.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theSessionCallbackForwardsEveryCallbackToItsDelegate() throws Exception {
+		List<String> calls = new ArrayList<>();
+		MqttMessage message = new MqttMessage("x".getBytes());
+		FakeDeliveryToken token = new FakeDeliveryToken(7);
+		Exception cause = new Exception("lost");
+		MqttCallbackExtended extended = new MqttCallbackExtended() {
+			@Override
+			public void connectionLost(Throwable t) {
+				calls.add("connectionLost:" + (t == cause));
+			}
+
+			@Override
+			public void messageArrived(String topic, MqttMessage m) {
+				calls.add("messageArrived:" + topic + ":" + (m == message));
+			}
+
+			@Override
+			public void deliveryComplete(IMqttDeliveryToken t) {
+				calls.add("deliveryComplete:" + (t == token));
+			}
+
+			@Override
+			public void connectComplete(boolean reconnect, String serverURI) {
+				calls.add("connectComplete:" + reconnect + ":" + serverURI);
+			}
+		};
+
+		MqttCallbackExtended wrapper = newSessionCallback(fakeClient, extended);
+		wrapper.messageArrived("a/topic", message);
+		wrapper.deliveryComplete(token);
+		wrapper.connectComplete(true, "tcp://server:1883");
+		wrapper.connectionLost(cause);
+		Assert.assertEquals(calls, List.of("messageArrived:a/topic:true", "deliveryComplete:true",
+				"connectComplete:true:tcp://server:1883", "connectionLost:true"));
+
+		calls.clear();
+		MqttCallback plain = new MqttCallback() {
+			@Override
+			public void connectionLost(Throwable t) {
+				calls.add("connectionLost");
+			}
+
+			@Override
+			public void messageArrived(String topic, MqttMessage m) {
+				calls.add("messageArrived");
+			}
+
+			@Override
+			public void deliveryComplete(IMqttDeliveryToken t) {
+				calls.add("deliveryComplete");
+			}
+		};
+		MqttCallbackExtended plainWrapper = newSessionCallback(fakeClient, plain);
+		plainWrapper.connectComplete(false, "tcp://server:1883");
+		plainWrapper.messageArrived("a/topic", message);
+		plainWrapper.deliveryComplete(token);
+		plainWrapper.connectionLost(cause);
+		Assert.assertEquals(calls, List.of("messageArrived", "deliveryComplete", "connectionLost"),
+				"A plain MqttCallback delegate must get every callback it has, and connectComplete() must not fail");
 	}
 
 	/**
@@ -2154,10 +2443,7 @@ public class TahuClientPublishBufferTest {
 			Assert.assertTrue(fakeClient.publishedTopics().contains(LWT_TOPIC),
 					"The death certificate must still be published - only the wait for it is dropped");
 		} finally {
-			Object monitorThread = get(tahuClient, "connectionMonitorThread");
-			if (monitorThread != null) {
-				((Thread) monitorThread).interrupt();
-			}
+			stopConnectionMonitor();
 		}
 	}
 
@@ -2637,6 +2923,252 @@ public class TahuClientPublishBufferTest {
 	}
 
 	/**
+	 * Paho refuses every PUBLISH, QoS 0 included, once its in-flight count reaches the window it was given. With
+	 * that window the same size as the publish window, a full set of unacknowledged QoS 1 messages shut out QoS 0
+	 * too - the QoS 0 LWT fallback could never succeed in the state it exists for. With every permit taken, QoS 0
+	 * must still go out, and the window must not overflow for a very large publish window.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theMqttClientWindowLeavesRoomForQos0BeyondThePublishWindow() throws Exception {
+		// Every permit held by an unacknowledged QoS 1 message
+		wire(0, 8);
+
+		tahuClient.publish("topic/qos0", "0".getBytes(), 0, false);
+
+		Assert.assertEquals(fakeClient.publishedTopics(), List.of("topic/qos0"),
+				"A full publish window must not shut out QoS 0 - the MQTT client's window needs room beyond it");
+
+		tahuClient.setMaxInflightMessages(Integer.MAX_VALUE);
+		Assert.assertEquals(invoke(tahuClient, "getPahoMaxInflight"), Integer.MAX_VALUE,
+				"The reserve must saturate, not overflow into a negative window");
+	}
+
+	/**
+	 * The window the tests above run under is the one connect() hands Paho - checked on the Paho client itself.
+	 *
+	 * wire() takes its window from getPahoMaxInflight() directly, so on their own the window tests would stay green
+	 * if connect() went back to handing Paho the bare publish window, which is how the QoS 0 fallback first shipped
+	 * broken. Paho stores the window in ClientComms.connect() before the socket is opened, so a refused connect is
+	 * enough. getClientStateDebug() is also what applications read it through.
+	 *
+	 * The client targets a closed port rather than the fixture's 1883 - see newTahuClientOnAClosedPort().
+	 */
+	@Test(
+			timeOut = 15000)
+	public void connectHandsTheMqttClientTheWindowWithTheQos0Reserve() throws Exception {
+		TahuClient client = newTahuClientOnAClosedPort("test-client-window");
+		client.setMaxInflightMessages(500);
+		client.connect();
+		try {
+			awaitTrue(() -> {
+				try {
+					// Read once per check: between attempts the retry loop clears the field and builds a new session
+					TahuMqttAsyncClient session = (TahuMqttAsyncClient) get(client, "client");
+					Properties state = session != null ? session.getClientStateDebug() : null;
+					return state != null && Integer.valueOf(564).equals(state.get("maxInflight"));
+				} catch (NullPointerException e) {
+					// Paho's getDebug() throws on a client already closed - a session the loop just discarded
+					return false;
+				} catch (Exception e) {
+					throw new IllegalStateException(e);
+				}
+			}, "connect() must hand Paho the publish window plus the 64-slot QoS 0 reserve - 564 for a window of 500");
+			Assert.assertEquals(client.getMaxInflightMessages(), 500,
+					"The publish window itself is unchanged - the reserve is only on the MQTT client's side");
+		} finally {
+			stopRetryingAndClose(client);
+		}
+	}
+
+	/**
+	 * The size of the reserve. Paho itself counts at most one QoS 0 at a time, so any reserve above one would do;
+	 * this pins the 64 under a stricter fake where every accepted QoS 0 keeps a slot (holdQos0Writes()). With 63 of
+	 * them held, the QoS 0 LWT fallback must still go out. A smaller reserve passes every other test, because
+	 * elsewhere QoS 0 is released at once.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theQos0ReserveStillHoldsTheDeathCertificateBehindABurstOfUnwrittenQos0() throws Exception {
+		wire(0, 8);
+		configureLwt(1);
+		fakeClient.holdQos0Writes();
+		for (int i = 0; i < 63; i++) {
+			tahuClient.publish("topic/qos0-" + i, "0".getBytes(), 0, false);
+		}
+
+		tahuClient.disconnect(0, 1, true, true, false);
+
+		Assert.assertTrue(fakeClient.publishedTopics().contains(LWT_TOPIC),
+				"63 unwritten QoS 0 messages must leave a slot for the QoS 0 death certificate");
+	}
+
+	/**
+	 * Under the same stricter fake, with the reserve full the QoS 0 fallback is refused too, and the disconnect must
+	 * fall back to the Will by closing without a DISCONNECT. Not a state Paho reaches - it covers the LWT failing by
+	 * every route, whatever the cause.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aReserveFilledByUnwrittenQos0LeavesTheDeathCertificateToTheWill() throws Exception {
+		wire(0, 8);
+		configureLwt(1);
+		fakeClient.holdQos0Writes();
+		for (int i = 0; i < 64; i++) {
+			tahuClient.publish("topic/qos0-" + i, "0".getBytes(), 0, false);
+		}
+
+		tahuClient.disconnect(0, 1, true, true, false);
+
+		Assert.assertFalse(fakeClient.publishedTopics().contains(LWT_TOPIC),
+				"Precondition: with the reserve full, Paho must refuse the QoS 0 death certificate too");
+		Assert.assertTrue(fakeClient.disconnectForciblyCalled, "The disconnect must still complete");
+		Assert.assertFalse(fakeClient.disconnectSent,
+				"No death certificate went out by any route, so the DISCONNECT must be withheld and the Will left "
+						+ "to fire");
+	}
+
+	/**
+	 * An explicit publishLwt(true) must not wait on a QoS 0 death certificate either - the same gate as
+	 * aDeathCertificateDowngradedToQos0IsNotWaitedOn, on the caller's path. With the reserve, the QoS 0 fallback now
+	 * succeeds, and the wait it reached holds clientLock for keepAlive seconds on a token only the callback thread
+	 * can complete.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS * 4)
+	public void anExplicitDeathCertificateDowngradedToQos0IsNotWaitedOn() throws Exception {
+		wire(0, 8);
+		configureLwt(1);
+		fakeClient.shutdownAckThread();
+
+		assertExplicitLwtReturnsWithinBudget();
+
+		Assert.assertTrue((Boolean) get(tahuClient, "lwtDowngradedToQos0"),
+				"Precondition: the certificate must have been downgraded to QoS 0, or this tests nothing");
+	}
+
+	/** ...and neither on one configured at QoS 0, which never sets the downgrade flag. */
+	@Test(
+			timeOut = TIMEOUT_MS * 4)
+	public void anExplicitDeathCertificateConfiguredAtQos0IsNotWaitedOn() throws Exception {
+		wire(8, 8);
+		configureLwt(0);
+		fakeClient.shutdownAckThread();
+
+		assertExplicitLwtReturnsWithinBudget();
+
+		Assert.assertFalse((Boolean) get(tahuClient, "lwtDowngradedToQos0"),
+				"Precondition: a QoS 0 certificate is not a downgrade, so the flag alone cannot gate the wait");
+	}
+
+	private void assertExplicitLwtReturnsWithinBudget() throws Exception {
+		final CountDownLatch returned = new CountDownLatch(1);
+		Thread publisher = new Thread(() -> {
+			try {
+				tahuClient.publishLwt(true);
+			} catch (Exception e) {
+				// Reported by the assertions below
+			} finally {
+				returned.countDown();
+			}
+		}, "explicit-lwt");
+		publisher.setDaemon(true);
+		publisher.start();
+
+		boolean finished = returned.await(LWT_CONFIRMATION_BUDGET_MS, TimeUnit.MILLISECONDS);
+
+		// Unwedged before the assertions, so a failing run does not leave the rest of the budget behind it
+		publisher.interrupt();
+		publisher.join(TIMEOUT_MS);
+
+		Assert.assertTrue(fakeClient.publishedTopics().contains(LWT_TOPIC),
+				"Precondition: the death certificate must have been published, or there is nothing to wait on");
+		Assert.assertTrue(finished,
+				"publishLwt(true) did not return within " + LWT_CONFIRMATION_BUDGET_MS + "ms on a QoS 0 death "
+						+ "certificate - it waited, holding clientLock, on a token only the stalled callback thread "
+						+ "can complete");
+	}
+
+	/**
+	 * A caller may publish the death certificate itself, before unsubscribing, and then disconnect with
+	 * publishLwt=false so it is not sent twice. If that explicit LWT could not be published, the disconnect must
+	 * still withhold the DISCONNECT so the Will fires. The escalation used to sit inside 'if (publishLwt)', so this
+	 * call shape sent a clean DISCONNECT and subscribers got neither the certificate nor the Will.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aFailedExplicitLwtWithholdsTheDisconnectWhenTheDisconnectPublishesNoLwt() throws Exception {
+		wire(8, 8);
+		configureLwt(1);
+		fakeClient.failNextPublishes(Integer.MAX_VALUE);
+
+		// Rethrown when every route fails, which is how the caller hears of it - and why it cannot be relied on
+		Assert.expectThrows(TahuException.class, () -> tahuClient.publishLwt(false));
+		tahuClient.disconnect(0, 1, true, false, false);
+
+		Assert.assertTrue(fakeClient.disconnectForciblyCalled, "The disconnect must still complete");
+		Assert.assertFalse(fakeClient.disconnectSent,
+				"The explicit LWT failed, so the DISCONNECT must be withheld and the Will left to fire");
+	}
+
+	/**
+	 * The same call shape with the window exhausted, as in the field: the explicit LWT goes out downgraded to QoS 0,
+	 * which carries no guarantee, so the following publishLwt=false disconnect must still leave the Will to fire.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aDowngradedExplicitLwtWithholdsTheDisconnectWhenTheDisconnectPublishesNoLwt() throws Exception {
+		wire(0, 8);
+		configureLwt(1);
+
+		tahuClient.publishLwt(false);
+		tahuClient.disconnect(0, 1, true, false, false);
+
+		Assert.assertEquals(fakeClient.publishedTopics(), List.of(LWT_TOPIC),
+				"The explicit LWT must go out at QoS 0, and the publishLwt=false disconnect must not send another");
+		Assert.assertFalse(fakeClient.disconnectSent,
+				"A downgraded explicit LWT is not acknowledged, so the DISCONNECT must be withheld");
+	}
+
+	/** The converse: an explicit LWT that went out at its configured QoS leaves the clean DISCONNECT standing. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void anAcknowledgedExplicitLwtStillSendsTheDisconnectWhenTheDisconnectPublishesNoLwt() throws Exception {
+		wire(8, 8);
+		configureLwt(1);
+
+		tahuClient.publishLwt(false);
+		tahuClient.disconnect(0, 1, true, false, false);
+
+		Assert.assertEquals(fakeClient.publishedTopics(), List.of(LWT_TOPIC));
+		Assert.assertTrue(fakeClient.disconnectSent, "An acknowledged explicit LWT needs no Will behind it");
+	}
+
+	/**
+	 * The verdict belongs to the session it was reached in. A failed LWT in one session must not withhold the
+	 * DISCONNECT of a later session's disconnect that published no LWT at all.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aFailedLwtDoesNotWithholdTheNextSessionsDisconnect() throws Exception {
+		wire(8, 8);
+		configureLwt(1);
+		fakeClient.failNextPublishes(Integer.MAX_VALUE);
+		Assert.expectThrows(TahuException.class, () -> tahuClient.publishLwt(false));
+		tahuClient.disconnect(0, 1, true, false, false);
+		Assert.assertFalse(fakeClient.disconnectSent, "Precondition: the first session withheld its DISCONNECT");
+
+		// The next session: live again, and nothing fails
+		fakeClient.failNextPublishes(0);
+		fakeClient.markConnected();
+		wire(8, 8);
+		tahuClient.disconnect(0, 1, true, false, false);
+
+		Assert.assertTrue(fakeClient.disconnectSent,
+				"A disconnect that published no LWT this session must send its DISCONNECT");
+	}
+
+	/**
 	 * Backpressure that clears must not cost the session.
 	 *
 	 * An exhausted window or a queued message is the ordinary condition the publish buffer exists to absorb, and it
@@ -2850,6 +3382,681 @@ public class TahuClientPublishBufferTest {
 	}
 
 	// ------------------------------------------------------------------------------------------------------------
+	// The BIRTH is withheld until the subscriptions are granted - IMM-5498
+	// ------------------------------------------------------------------------------------------------------------
+
+	/**
+	 * The ONLINE STATE must not go out before the MQTT Server has granted the subscriptions it announces.
+	 *
+	 * Transmission flushes its store and forward history on a Host Application's ONLINE STATE. Published ahead of the
+	 * SUBACKs, it announced a session that a denied subscription then forcibly disconnected, and the history flushed
+	 * into that window was lost.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theBirthIsWithheldUntilTheSubscriptionsAreGranted() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"The BIRTH must not be published before the SUBACK has arrived");
+			Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(), "Nothing has been granted yet");
+
+			fakeClient.subAck(0, new int[] { 0 });
+
+			Assert.assertTrue(tahuClient.isSubscriptionsConfirmed(), "The only SUBACK granted everything asked for");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(BIRTH_TOPIC),
+					"The SUBACK that confirms the subscriptions must publish the withheld BIRTH");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** A denied subscription cycles the connection, and the session it ends must never have announced itself. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theBirthIsNeverPublishedWhenASubscriptionIsDenied() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			// 0x80 - the SUBACK return code for a subscription the MQTT Server refused
+			fakeClient.subAck(0, new int[] { 0x80 });
+
+			Assert.assertTrue(fakeClient.disconnectForciblyCalled, "A denied subscription must cycle the connection");
+			Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(), "A denied subscription confirms nothing");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"The BIRTH must not be published for a connection whose subscriptions were denied");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** Split across several SUBSCRIBE packets, it is the last SUBACK to arrive that confirms the connection. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theBirthWaitsForEverySubAckWhenTheSubscriptionsAreBatched() throws Exception {
+		wireForConnectComplete();
+		tahuClient.setMaxTopicsPerSubscribe(1);
+		addSubscription("spBv1.0/G1/#", 0);
+		addSubscription("spBv1.0/G2/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			Assert.assertEquals(fakeClient.subscribeListenerCount(), 2, "Precondition: one SUBSCRIBE per topic");
+
+			fakeClient.subAck(1, new int[] { 0 });
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"One SUBACK of two confirms nothing - the other subscription may still be denied");
+
+			fakeClient.subAck(0, new int[] { 0 });
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(BIRTH_TOPIC),
+					"The last SUBACK to arrive must publish the BIRTH");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/**
+	 * A SUBACK from an earlier connection must not confirm the current one.
+	 *
+	 * Paho's automatic reconnect reuses the same client object, so the SUBACK cannot be told apart by the client it
+	 * arrived on - only by the connection it was requested for.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aSubAckFromAnEarlierConnectionDoesNotPublishTheBirth() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			tahuClient.connectComplete(true, "tcp://localhost:1883");
+
+			fakeClient.subAck(0, new int[] { 0 });
+			Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(),
+					"The SUBACK for the first connection must not confirm the second");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"The BIRTH must not be published on the strength of an earlier connection's SUBACK");
+
+			fakeClient.subAck(1, new int[] { 0 });
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(BIRTH_TOPIC),
+					"The current connection's own SUBACK must publish the BIRTH");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** Going online mid-connection must wait for the subscriptions too, not just the BIRTH connectComplete() sends. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void setOnlineStateWithholdsTheBirthUntilTheSubscriptionsAreGranted() throws Exception {
+		wireForConnectComplete();
+		set(tahuClient, "onlineState", false);
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			tahuClient.setOnlineState(true);
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"setOnlineState() must not publish the BIRTH before the SUBACK has arrived");
+
+			fakeClient.subAck(0, new int[] { 0 });
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(BIRTH_TOPIC),
+					"The withheld BIRTH must be published once the subscriptions are confirmed");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** With nothing to subscribe to there is nothing to wait for, and the BIRTH goes out on connect as before. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theBirthIsPublishedOnConnectWhenThereAreNoSubscriptions() throws Exception {
+		wireForConnectComplete();
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			Assert.assertTrue(tahuClient.isSubscriptionsConfirmed(), "No subscriptions means nothing to confirm");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(BIRTH_TOPIC),
+					"The BIRTH must be published on connect when there are no subscriptions");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/**
+	 * A SUBSCRIBE that cannot be sent leaves its SUBACK unarrivable, so the BIRTH would be withheld for the life of the
+	 * connection. The connection must cycle instead, as it does for a refused subscription.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aSubscribeThatCannotBeSentCyclesTheConnectionWithoutABirth() throws Exception {
+		wireForConnectComplete();
+		tahuClient.setMaxTopicsPerSubscribe(1);
+		addSubscription("spBv1.0/G1/#", 0);
+		addSubscription("spBv1.0/G2/#", 0);
+		fakeClient.failSubscribeRequest(1);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			Assert.assertTrue(fakeClient.disconnectForciblyCalled,
+					"A SUBSCRIBE that could not be sent must cycle the connection");
+
+			fakeClient.subAck(0, new int[] { 0 });
+			Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(),
+					"The SUBACK for the batch that was sent must not confirm a connection missing the other");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"The BIRTH must not be published for a connection that could not make all its subscriptions");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** A SUBSCRIBE that fails outright cycles the connection, and its session must never have announced itself. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theBirthIsNeverPublishedWhenASubscribeFails() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			fakeClient.subFail(0);
+
+			Assert.assertTrue(fakeClient.disconnectForciblyCalled, "A failed SUBSCRIBE must cycle the connection");
+			Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(), "A failed SUBSCRIBE confirms nothing");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"The BIRTH must not be published for a connection whose SUBSCRIBE failed");
+			Assert.assertEquals(callback.subscriptionsConfirmedCount.get(), 0,
+					"The application must not hear that the subscriptions were confirmed");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** Going offline while the SUBACKs are outstanding must stop the confirming SUBACK from publishing the BIRTH. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theConfirmingSubAckDoesNotPublishTheBirthOnceTheClientHasGoneOffline() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			set(tahuClient, "onlineState", false);
+			fakeClient.subAck(0, new int[] { 0 });
+
+			Assert.assertTrue(tahuClient.isSubscriptionsConfirmed(), "The subscriptions are confirmed regardless");
+			Assert.assertFalse(fakeClient.publishedTopics().contains(BIRTH_TOPIC),
+					"A client that went offline before its SUBACK arrived must not publish the BIRTH on it");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** The application hears once per connection, on the SUBACK that confirms it - and not for a stale one. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theApplicationIsToldOnceTheSubscriptionsAreConfirmed() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			tahuClient.connectComplete(true, "tcp://localhost:1883");
+
+			fakeClient.subAck(0, new int[] { 0 });
+			Assert.assertEquals(callback.subscriptionsConfirmedCount.get(), 0,
+					"A SUBACK for an earlier connection must not be reported as confirming the current one");
+
+			fakeClient.subAck(1, new int[] { 0 });
+			Assert.assertEquals(callback.subscriptionsConfirmedCount.get(), 1,
+					"The confirming SUBACK must be reported to the application exactly once");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** With nothing to subscribe to, the connection is confirmed on connect and the application is told so. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theApplicationIsToldOnConnectWhenThereAreNoSubscriptions() throws Exception {
+		wireForConnectComplete();
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			Assert.assertEquals(callback.subscriptionsConfirmedCount.get(), 1,
+					"A connection with nothing to subscribe to is confirmed on connect");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/**
+	 * With the opt-in, a subscription refused on a live connection cycles it, the way one refused in connectComplete()
+	 * does - rather than leaving the client announced ONLINE without it.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aRefusedSubscriptionOnALiveConnectionCyclesItWhenOptedIn() throws Exception {
+		wire(8, 8);
+		tahuClient.setReconnectOnRefusedSubscription(true);
+		fakeClient.grantOnSyncSubscribe(new int[] { 0x80 });
+
+		int granted = tahuClient.subscribe("spBv1.0/G9/#", 0);
+
+		Assert.assertEquals(granted, 0x80, "The caller still sees what the MQTT Server granted");
+		awaitTrue(() -> callback.connectionLostCount.get() == 1,
+				"A refused subscription must tear the session down and re-arm the reconnect");
+		Assert.assertNull(get(tahuClient, "client"), "The session the refusal happened on must be torn down");
+	}
+
+	/** Without the opt-in, subscribe() only reports the refusal - every other client keeps the old behaviour. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aRefusedSubscriptionDoesNotCycleTheConnectionByDefault() throws Exception {
+		wire(8, 8);
+		fakeClient.grantOnSyncSubscribe(new int[] { 0x80 });
+
+		int granted = tahuClient.subscribe("spBv1.0/G9/#", 0);
+
+		Assert.assertEquals(granted, 0x80, "The caller sees what the MQTT Server granted");
+		Thread.sleep(500);
+		Assert.assertEquals(callback.connectionLostCount.get(), 0, "Nothing must be torn down without the opt-in");
+		Assert.assertSame(get(tahuClient, "client"), fakeClient, "The session must be left as it was");
+	}
+
+	/** A granted subscription is not a refusal, opted in or not. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aGrantedSubscriptionDoesNotCycleTheConnection() throws Exception {
+		wire(8, 8);
+		tahuClient.setReconnectOnRefusedSubscription(true);
+
+		Assert.assertEquals(tahuClient.subscribe("spBv1.0/G9/#", 1), 1, "Precondition: the subscription is granted");
+		Thread.sleep(500);
+		Assert.assertEquals(callback.connectionLostCount.get(), 0, "A granted subscription must not cycle anything");
+	}
+
+	/**
+	 * A SUBACK that never arrives would leave the BIRTH withheld for the life of the connection - connected, never
+	 * ONLINE and never retried. The connection must be cycled once the SUBACKs are overdue.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aSubAckThatNeverArrivesCyclesTheConnection() throws Exception {
+		wireForConnectComplete();
+		tahuClient.setSubAckTimeout(300);
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			awaitTrue(() -> callback.connectionLostCount.get() == 1,
+					"Overdue SUBACKs must tear the session down and re-arm the reconnect");
+			Assert.assertNull(get(tahuClient, "client"), "The session whose SUBACKs never came must be torn down");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"The BIRTH must not be published for a connection whose SUBACKs never came");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** SUBACKs that arrive within the timeout leave the connection alone. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void subAcksThatArriveInTimeDoNotCycleTheConnection() throws Exception {
+		wireForConnectComplete();
+		tahuClient.setSubAckTimeout(300);
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			fakeClient.subAck(0, new int[] { 0 });
+
+			Thread.sleep(800);
+			Assert.assertEquals(callback.connectionLostCount.get(), 0,
+					"A connection confirmed in time must not be cycled when the timeout passes");
+			Assert.assertSame(get(tahuClient, "client"), fakeClient, "The session must be left as it was");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(BIRTH_TOPIC), "The BIRTH must be published");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** Twice the keepAlive by default, so a healthy but slow MQTT Server is not cycled; overridable. */
+	@Test
+	public void theSubAckTimeoutDefaultsToTwiceTheKeepAlive() throws Exception {
+		Assert.assertEquals(tahuClient.getSubAckTimeout(), 60000L, "keepAlive 30s -> 60s by default");
+
+		tahuClient.setSubAckTimeout(1234);
+		Assert.assertEquals(tahuClient.getSubAckTimeout(), 1234L, "An explicit timeout must be used as given");
+	}
+
+	/** A timeout of 0 turns the SUBACK timeout off, and a negative one restores the default. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aSubAckTimeoutOfZeroWaitsIndefinitely() throws Exception {
+		wireForConnectComplete();
+		tahuClient.setSubAckTimeout(0);
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			Thread.sleep(800);
+			Assert.assertEquals(callback.connectionLostCount.get(), 0, "With no timeout nothing must be cycled");
+			Assert.assertNull(get(tahuClient, "subAckWatchdog"), "With no timeout nothing must be scheduled");
+
+			tahuClient.setSubAckTimeout(-1);
+			Assert.assertEquals(tahuClient.getSubAckTimeout(), 60000L, "A negative timeout must restore the default");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/**
+	 * The SUBACK watchdog thread is shared by every client through a static executor. If it never exited it would
+	 * keep this class loader reachable for the life of the JVM, and a host that loads the library per module (an
+	 * Ignition gateway) would retain the previous module's whole heap on every module restart - IMM-742. Once the
+	 * SUBACKs are confirmed and nothing is pending, the thread must be gone.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theSubAckWatchdogThreadExitsOnceNothingIsPending() throws Exception {
+		wireForConnectComplete();
+		tahuClient.setSubAckTimeout(300);
+		addSubscription("spBv1.0/#", 0);
+
+		/*
+		 * The executor is shared by every client in this JVM, and other tests here leave clients connected with
+		 * their 60-second default timeouts still queued. Those keep the thread alive, correctly, so start this test
+		 * from an empty queue: it is the pending-work rule that is under test, not the other tests' leftovers.
+		 */
+		Field watchdogExecutor = TahuClient.class.getDeclaredField("SUBACK_WATCHDOG");
+		watchdogExecutor.setAccessible(true);
+		((ScheduledThreadPoolExecutor) watchdogExecutor.get(null)).getQueue().clear();
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			Assert.assertNotNull(get(tahuClient, "subAckWatchdog"), "Precondition: a timeout is pending");
+			Assert.assertTrue(isSubAckWatchdogThreadAlive(), "Precondition: the watchdog thread is running");
+
+			fakeClient.subAck(0, new int[] { 0 });
+			Assert.assertNull(get(tahuClient, "subAckWatchdog"), "Confirmed SUBACKs must cancel the timeout");
+
+			awaitTrue(() -> !isSubAckWatchdogThreadAlive(),
+					"The watchdog thread must exit once no SUBACK timeout is pending");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/**
+	 * The idle timeout must never cost a pending timeout its thread. A SUBACK timeout longer than the thread's
+	 * keep-alive still has to fire: the last worker stays while a task is queued, however long it has been idle.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aSubAckTimeoutLongerThanTheThreadKeepAliveStillFires() throws Exception {
+		wireForConnectComplete();
+		tahuClient.setSubAckTimeout(1500);
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+
+			awaitTrue(() -> callback.connectionLostCount.get() == 1,
+					"A timeout longer than the watchdog thread's idle keep-alive must still cycle the connection");
+			Assert.assertNull(get(tahuClient, "client"), "The session whose SUBACKs never came must be torn down");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	private static boolean isSubAckWatchdogThreadAlive() {
+		return Thread.getAllStackTraces().keySet().stream()
+				.anyMatch(thread -> "TahuSubAckWatchdog".equals(thread.getName()) && thread.isAlive());
+	}
+
+	/** The SUBACK timeout is cancelled once the SUBACKs are in, so a healthy connect leaves nothing scheduled. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theSubAckTimeoutIsCancelledWhenTheSubAcksArrive() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			Assert.assertNotNull(get(tahuClient, "subAckWatchdog"), "Precondition: the SUBACKs are being waited on");
+
+			fakeClient.subAck(0, new int[] { 0 });
+
+			Assert.assertNull(get(tahuClient, "subAckWatchdog"), "The confirmed connection's timeout must be cancelled");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/**
+	 * A SUBACK that arrives after its connection timed out must not publish the BIRTH. The timeout writes the
+	 * connection off under clientLock before the teardown, so the late SUBACK finds nothing to confirm.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aSubAckArrivingAfterTheTimeoutPublishesNoBirth() throws Exception {
+		wireForConnectComplete();
+		tahuClient.setSubAckTimeout(300);
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			awaitTrue(() -> callback.connectionLostCount.get() == 1, "Precondition: the SUBACKs timed out");
+
+			fakeClient.subAck(0, new int[] { 0 });
+
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(),
+					"A SUBACK for a connection that timed out must not publish its BIRTH");
+			Assert.assertEquals(callback.subscriptionsConfirmedCount.get(), 0,
+					"A connection that timed out must not be reported as confirmed");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/**
+	 * A lost connection is not confirmed, and neither is the next one until its own SUBACKs are in. Paho's automatic
+	 * reconnect reports connected before connectComplete() runs, and an ONLINE published in that window would go
+	 * out ahead of the re-subscribes.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aLostConnectionIsNotConfirmedUntilItsSuccessorIsGranted() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 0);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			fakeClient.subAck(0, new int[] { 0 });
+			Assert.assertTrue(tahuClient.isSubscriptionsConfirmed(), "Precondition: the connection is confirmed");
+
+			fakeClient.markDisconnected();
+			Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(), "A disconnected client must not be confirmed");
+
+			// Without the client, as the TRACE dump in connectionLost() needs a real Paho session
+			set(tahuClient, "client", null);
+			tahuClient.connectionLost(new Throwable("test"));
+			set(tahuClient, "client", fakeClient);
+			fakeClient.markConnected();
+			Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(),
+					"A reconnected client must not carry the lost connection's confirmation");
+
+			tahuClient.connectComplete(true, "tcp://localhost:1883");
+			Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(), "The new connection's SUBACK is still to come");
+
+			fakeClient.subAck(1, new int[] { 0 });
+			Assert.assertTrue(tahuClient.isSubscriptionsConfirmed(), "The new connection's own SUBACK confirms it");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** MQTT allows the MQTT Server to grant a lower QoS than requested. That is a grant, not a refusal. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aDowngradedQosConfirmsTheConnection() throws Exception {
+		wireForConnectComplete();
+		addSubscription("spBv1.0/#", 2);
+
+		try {
+			tahuClient.connectComplete(false, "tcp://localhost:1883");
+			fakeClient.subAck(0, new int[] { 1 });
+
+			Assert.assertFalse(fakeClient.disconnectForciblyCalled, "A downgraded QoS must not cycle the connection");
+			Assert.assertTrue(tahuClient.isSubscriptionsConfirmed(), "A downgraded QoS is still a grant");
+			Assert.assertEquals(fakeClient.publishedTopics(), List.of(BIRTH_TOPIC), "The BIRTH must be published");
+		} finally {
+			stopConnectionMonitor();
+		}
+	}
+
+	/** The same on a live connection: opted in, a downgraded QoS is returned to the caller and cycles nothing. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aDowngradedQosOnALiveConnectionDoesNotCycleIt() throws Exception {
+		wire(8, 8);
+		tahuClient.setReconnectOnRefusedSubscription(true);
+		fakeClient.grantOnSyncSubscribe(new int[] { 1 });
+
+		Assert.assertEquals(tahuClient.subscribe("spBv1.0/G9/#", 2), 1, "The caller sees the QoS that was granted");
+		Thread.sleep(500);
+		Assert.assertEquals(callback.connectionLostCount.get(), 0, "A downgraded QoS must not cycle the connection");
+	}
+
+	/**
+	 * A refusal in a multi-topic subscribe keeps every topic, as the single-topic subscribe() keeps its one, so the
+	 * re-subscribe on the next connection includes them all. The connection is cycled once.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	@SuppressWarnings("unchecked")
+	public void aRefusalInAMultiTopicSubscribeKeepsEveryTopic() throws Exception {
+		wire(8, 8);
+		tahuClient.setReconnectOnRefusedSubscription(true);
+		fakeClient.grantOnSyncSubscribe(new int[] { 0, 0x80, 0, 0x80 });
+
+		try {
+			tahuClient.subscribe(new String[] { "a/#", "b/#", "c/#", "d/#" }, new int[] { 0, 0, 0, 0 });
+			Assert.fail("A refusal must still be reported to the caller");
+		} catch (TahuException e) {
+			// Expected
+		}
+
+		Assert.assertEquals(((Map<String, Integer>) get(tahuClient, "subscriptions")).keySet(),
+				Set.of("a/#", "b/#", "c/#", "d/#"), "Every topic must be kept for the next connection");
+		Assert.assertFalse(tahuClient.isSubscriptionsConfirmed(), "A refused connection must not be confirmed");
+		awaitTrue(() -> callback.connectionLostCount.get() == 1, "The refusal must cycle the connection");
+		Thread.sleep(300);
+		Assert.assertEquals(callback.connectionLostCount.get(), 1, "Two refusals must cycle the connection once");
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	@SuppressWarnings("unchecked")
+	public void aRefusalInAMultiTopicSubscribeWithoutTheOptInKeepsOnlyTheGrantedTopics() throws Exception {
+		wire(8, 8);
+		fakeClient.grantOnSyncSubscribe(new int[] { 0, 0x80, 1, 0x80 });
+
+		try {
+			tahuClient.subscribe(new String[] { "a/#", "b/#", "c/#", "d/#" }, new int[] { 0, 0, 2, 0 });
+			Assert.fail("A refusal must still be reported to the caller");
+		} catch (TahuException e) {
+			// Expected
+		}
+
+		Assert.assertEquals(((Map<String, Integer>) get(tahuClient, "subscriptions")).keySet(), Set.of("a/#", "c/#"),
+				"A refused topic must not be kept, or every reconnect would be refused and forced closed");
+		Thread.sleep(300);
+		Assert.assertEquals(callback.connectionLostCount.get(), 0, "Without the opt-in a refusal must not cycle");
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	@SuppressWarnings("unchecked")
+	public void aTopicGrantedEarlierThenRefusedWithoutTheOptInIsNoLongerKept() throws Exception {
+		wire(8, 8);
+		addSubscription("a/#", 0);
+		addSubscription("b/#", 0);
+		addSubscription("c/#", 0);
+
+		fakeClient.grantOnSyncSubscribe(new int[] { 0x80 });
+		tahuClient.subscribe("a/#", 0);
+		fakeClient.grantOnSyncSubscribe(new int[] { 0, 0x80 });
+		try {
+			tahuClient.subscribe(new String[] { "b/#", "c/#" }, new int[] { 0, 0 });
+			Assert.fail("A refusal must still be reported to the caller");
+		} catch (TahuException e) {
+			// Expected
+		}
+
+		Assert.assertEquals(((Map<String, Integer>) get(tahuClient, "subscriptions")).keySet(), Set.of("b/#"),
+				"A topic stored by an earlier grant must be dropped once it is refused");
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	@SuppressWarnings("unchecked")
+	public void aRefusedSingleTopicSubscribeWithoutTheOptInIsNotKept() throws Exception {
+		wire(8, 8);
+		fakeClient.grantOnSyncSubscribe(new int[] { 0x80 });
+
+		Assert.assertEquals(tahuClient.subscribe("a/#", 0), 0x80, "The refusal must be returned to the caller");
+
+		Assert.assertFalse(((Map<String, Integer>) get(tahuClient, "subscriptions")).containsKey("a/#"),
+				"A refused topic must not be kept, or every reconnect would be refused and forced closed");
+		Thread.sleep(300);
+		Assert.assertEquals(callback.connectionLostCount.get(), 0, "Without the opt-in a refusal must not cycle");
+	}
+
+	/** A connected, online client with a BIRTH topic, for a test to drive connectComplete() on. */
+	private void wireForConnectComplete() throws Exception {
+		wire(8, 8);
+		configureBirth();
+		set(tahuClient, "onlineState", true);
+	}
+
+	/** Records a subscription the way subscribe() does on a client that is not yet connected. */
+	@SuppressWarnings("unchecked")
+	private void addSubscription(String topic, int qos) throws Exception {
+		((Map<String, Integer>) get(tahuClient, "subscriptions")).put(topic, qos);
+	}
+
+	/*
+	 * Stops the monitor the way the client does: shutdown() clears its keep-running flag, then interrupts. An interrupt
+	 * alone is not enough - ConnectionMonitor re-asserts it and loops, so every later sleep() throws at once and the
+	 * thread spins on clientLock for the rest of the JVM, slowing every test that runs after this one.
+	 */
+	private void stopConnectionMonitor() throws Exception {
+		Object monitorThread = get(tahuClient, "connectionMonitorThread");
+		if (monitorThread != null) {
+			invoke(monitorThread, "shutdown");
+			((Thread) monitorThread).join(2000);
+		}
+	}
+
+	// ------------------------------------------------------------------------------------------------------------
 	// Harness
 	// ------------------------------------------------------------------------------------------------------------
 
@@ -2871,6 +4078,19 @@ public class TahuClientPublishBufferTest {
 		set(tahuClient, "semaphore", new Semaphore(availablePermits, true));
 		set(tahuClient, "lockedMessageSet", ConcurrentHashMap.newKeySet());
 		set(tahuClient, "maxInFlightMessages", maxInflight);
+
+		// The window connect() hands Paho, with Paho enforcing it - so QoS 0 is refused here exactly when it would be
+		// in production. Read through the fields each time, since tests replace the semaphore and the limit.
+		fakeClient.modelPahoWindow((Integer) invoke(tahuClient, "getPahoMaxInflight"), () -> {
+			try {
+				return (Integer) get(tahuClient, "maxInFlightMessages") - semaphore().availablePermits();
+			} catch (Exception e) {
+				throw new IllegalStateException(e);
+			}
+		});
+
+		// A live session with no subscriptions outstanding, which is what connectComplete() leaves without any
+		set(tahuClient, "subscriptionsConfirmedGeneration", ((AtomicLong) get(tahuClient, "connectGeneration")).get());
 		startDrain();
 	}
 
@@ -2893,6 +4113,28 @@ public class TahuClientPublishBufferTest {
 
 	private void startDrain() throws Exception {
 		invoke(tahuClient, "startPublishBufferDrainThread");
+	}
+
+	/* Binds a drain to a session's client, as connect() does once it has built the client. */
+	private void bindDrain(Object drain, TahuMqttAsyncClient session) throws Exception {
+		Method bind = TahuClient.class.getDeclaredMethod("bindPublishBufferDrain", drain.getClass(),
+				TahuMqttAsyncClient.class);
+		bind.setAccessible(true);
+		bind.invoke(tahuClient, drain, session);
+	}
+
+	/* The callback connect() installs on a session's Paho client - the route a lost connection is reported by. */
+	private MqttCallbackExtended newSessionCallback(TahuMqttAsyncClient session) throws Exception {
+		return newSessionCallback(session, tahuClient);
+	}
+
+	private MqttCallbackExtended newSessionCallback(TahuMqttAsyncClient session, MqttCallback delegate)
+			throws Exception {
+		Class<?> type = Class.forName(TahuClient.class.getName() + "$SessionCallback");
+		Constructor<?> constructor = type.getDeclaredConstructor(TahuClient.class, TahuMqttAsyncClient.class,
+				MqttCallback.class);
+		constructor.setAccessible(true);
+		return (MqttCallbackExtended) constructor.newInstance(tahuClient, session, delegate);
 	}
 
 	private void releasePermits(int count) throws Exception {
@@ -2989,6 +4231,46 @@ public class TahuClientPublishBufferTest {
 				new MqttServerUrl("tcp://localhost:1883"), null, null, true, 30, clientCallback, null, false);
 	}
 
+	/*
+	 * For the tests that drive a real connect() and need it refused. The fixture's 1883 is refused only while nothing
+	 * listens there - with an MQTT server on the machine the connect succeeds, the retry loop the tests observe never
+	 * runs, and close() refuses the live session. A port that was free a moment ago is refused either way.
+	 */
+	private TahuClient newTahuClientOnAClosedPort(String clientId) throws Exception {
+		int closedPort;
+		try (ServerSocket probe = new ServerSocket(0)) {
+			closedPort = probe.getLocalPort();
+		}
+		return new TahuClient(new MqttClientId(clientId, false), new MqttServerName("test-server"),
+				new MqttServerUrl("tcp://localhost:" + closedPort), null, null, true, 30, callback, null, false);
+	}
+
+	/*
+	 * Stops a real connect()'s retry loop and closes the Paho client it left. Sessions the loop discarded between
+	 * attempts it closed itself, so only the current one is left. Paho refuses close() with 32110 while a connect
+	 * attempt is still unwinding, which a loaded machine can stretch past the loop's exit, so the close is retried.
+	 */
+	private void stopRetryingAndClose(TahuClient client) throws Exception {
+		invoke(get(client, "connectRunnable"), "stopConnectAttempts");
+		Thread connectThread = (Thread) get(client, "connectRunnableThread");
+		if (connectThread != null) {
+			connectThread.interrupt();
+			connectThread.join(3000);
+		}
+		TahuMqttAsyncClient session = (TahuMqttAsyncClient) get(client, "client");
+		if (session == null) {
+			return;
+		}
+		awaitTrue(() -> {
+			try {
+				session.close(true);
+				return true;
+			} catch (MqttException e) {
+				return false;
+			}
+		}, "The refused session must close once its connect attempt has unwound");
+	}
+
 	/**
 	 * Polls for a condition the BIRTH recovery worker satisfies asynchronously.
 	 *
@@ -3022,10 +4304,10 @@ public class TahuClientPublishBufferTest {
 		return field.get(target);
 	}
 
-	private static void invoke(Object target, String methodName) throws Exception {
+	private static Object invoke(Object target, String methodName) throws Exception {
 		Method method = target.getClass().getDeclaredMethod(methodName);
 		method.setAccessible(true);
-		method.invoke(target);
+		return method.invoke(target);
 	}
 
 	private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
@@ -3057,9 +4339,82 @@ public class TahuClientPublishBufferTest {
 		private volatile boolean disconnectForciblyCalled;
 		private volatile Runnable duringDisconnectForcibly;
 		private volatile boolean closeThrows;
+		private final List<IMqttActionListener> subscribeListeners = new ArrayList<>();
+		private volatile int failSubscribeRequestAt = -1;
+		private volatile int[] grantOnSyncSubscribe;
+		private volatile int pahoMaxInflight = Integer.MAX_VALUE;
+		private volatile IntSupplier unacknowledgedInFlight = () -> 0;
+		private volatile boolean holdQos0Writes;
+		private final AtomicInteger unwrittenQos0 = new AtomicInteger();
 
 		private FakeMqttClient() throws MqttException {
 			super("tcp://localhost:1883", "test-client", null);
+		}
+
+		/*
+		 * Recorded rather than answered, so a test decides when each SUBACK arrives and what it grants - the window
+		 * between the SUBSCRIBE and its SUBACK is the one the BIRTH must not be published in.
+		 */
+		@Override
+		public synchronized IMqttToken subscribe(String[] topicFilters, int[] qos, Object userContext,
+				IMqttActionListener callback) throws MqttException {
+			if (subscribeListeners.size() == failSubscribeRequestAt) {
+				// 32202 == REASON_CODE_MAX_INFLIGHT, which Paho throws before a SUBSCRIBE is ever sent
+				throw new MqttException(32202);
+			}
+			subscribeListeners.add(callback);
+			return new FakeDeliveryToken(nextMessageId.getAndIncrement());
+		}
+
+		/*
+		 * The synchronous subscribe() path: the SUBACK is answered at once with grantOnSyncSubscribe, or with exactly
+		 * what was asked for when that is unset.
+		 */
+		@Override
+		public IMqttToken subscribe(String topicFilter, int qos) {
+			return subscribe(new String[] { topicFilter }, new int[] { qos });
+		}
+
+		@Override
+		public IMqttToken subscribe(String[] topicFilters, int[] qos) {
+			FakeDeliveryToken token = new FakeDeliveryToken(nextMessageId.getAndIncrement());
+			int[] granted = grantOnSyncSubscribe;
+			token.grantedQos = granted != null ? granted : qos.clone();
+			token.markComplete();
+			return token;
+		}
+
+		/* Makes the index'th SUBSCRIBE sent from connectComplete() throw instead of being sent. */
+		private void failSubscribeRequest(int index) {
+			failSubscribeRequestAt = index;
+		}
+
+		private void grantOnSyncSubscribe(int[] grantedQos) {
+			grantOnSyncSubscribe = grantedQos;
+		}
+
+		/* Fails the index'th SUBSCRIBE outright, as Paho does when the SUBACK never comes because the connection went. */
+		private void subFail(int index) {
+			IMqttActionListener listener;
+			synchronized (this) {
+				listener = subscribeListeners.get(index);
+			}
+			listener.onFailure(new FakeDeliveryToken(nextMessageId.getAndIncrement()), new MqttException(32109));
+		}
+
+		private synchronized int subscribeListenerCount() {
+			return subscribeListeners.size();
+		}
+
+		/* Delivers the SUBACK for the index'th SUBSCRIBE, granting the given QoS levels (0x80 for a refusal). */
+		private void subAck(int index, int[] grantedQos) {
+			IMqttActionListener listener;
+			synchronized (this) {
+				listener = subscribeListeners.get(index);
+			}
+			FakeDeliveryToken token = new FakeDeliveryToken(nextMessageId.getAndIncrement());
+			token.grantedQos = grantedQos;
+			listener.onSuccess(token);
 		}
 
 		/**
@@ -3100,6 +4455,29 @@ public class TahuClientPublishBufferTest {
 
 		private void failNextPublishes(int count) {
 			failuresRemaining.set(count);
+		}
+
+		/*
+		 * Models Paho's own in-flight check, which this fake used to skip - and skipping it is how a QoS 0 LWT
+		 * fallback that could never work in production passed every test here. ClientState.send() refuses any
+		 * PUBLISH, whatever its QoS, with REASON_CODE_MAX_INFLIGHT once its in-flight count reaches the window it was
+		 * given. inFlight supplies the unacknowledged QoS > 0 count, including a message whose permit has been taken
+		 * but which has not reached publish() yet - so publish() discounts its own. That last part is conservative:
+		 * Paho counts a QoS > 0 message only once its sender thread takes it to write, not while it is still pending.
+		 */
+		private void modelPahoWindow(int maxInflight, IntSupplier inFlight) {
+			this.unacknowledgedInFlight = inFlight;
+			this.pahoMaxInflight = maxInflight;
+		}
+
+		/*
+		 * QoS 0 counts against Paho's window too, from the moment its single sender thread takes it until
+		 * notifySent() after the write - so in Paho at most one QoS 0 is counted at a time. The fake normally counts
+		 * none. Once set, every accepted QoS 0 publish keeps a slot: a stricter case than Paho can reach, used to pin
+		 * the size of the reserve rather than to model a real socket.
+		 */
+		private void holdQos0Writes() {
+			holdQos0Writes = true;
 		}
 
 		private synchronized List<String> publishedTopics() {
@@ -3161,6 +4539,14 @@ public class TahuClientPublishBufferTest {
 				// 32202 == REASON_CODE_MAX_INFLIGHT, the realistic transient failure
 				throw new MqttException(32202);
 			}
+			// A QoS > 0 caller took its permit before calling, so its own message is already in the count
+			int inFlightBeforeThis = unacknowledgedInFlight.getAsInt() - (qos > 0 ? 1 : 0) + unwrittenQos0.get();
+			if (inFlightBeforeThis >= pahoMaxInflight) {
+				throw new MqttException(MqttException.REASON_CODE_MAX_INFLIGHT);
+			}
+			if (qos == 0 && holdQos0Writes) {
+				unwrittenQos0.incrementAndGet();
+			}
 			synchronized (this) {
 				published.add(topic);
 			}
@@ -3216,6 +4602,7 @@ public class TahuClientPublishBufferTest {
 
 		private final int messageId;
 		private volatile boolean complete;
+		private int[] grantedQos = new int[0];
 		private Object userContext;
 		private IMqttActionListener actionCallback;
 
@@ -3287,7 +4674,7 @@ public class TahuClientPublishBufferTest {
 
 		@Override
 		public int[] getGrantedQos() {
-			return new int[0];
+			return grantedQos;
 		}
 
 		@Override
@@ -3305,6 +4692,13 @@ public class TahuClientPublishBufferTest {
 	private static class RecordingCallback extends NoOpCallback {
 
 		private final AtomicInteger connectionLostCount = new AtomicInteger();
+		private final AtomicInteger subscriptionsConfirmedCount = new AtomicInteger();
+
+		@Override
+		public void subscriptionsConfirmed(MqttServerName mqttServerName, MqttServerUrl mqttServerUrl,
+				MqttClientId clientId) {
+			subscriptionsConfirmedCount.incrementAndGet();
+		}
 		private final AtomicReference<Throwable> lastCause = new AtomicReference<>();
 
 		@Override
