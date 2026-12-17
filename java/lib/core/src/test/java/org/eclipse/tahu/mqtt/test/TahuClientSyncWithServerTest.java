@@ -17,7 +17,11 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.lang.reflect.Method;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -36,6 +40,7 @@ import org.eclipse.tahu.mqtt.MqttServerUrl;
 import org.eclipse.tahu.mqtt.TahuClient;
 import org.eclipse.tahu.mqtt.TahuMqttAsyncClient;
 import org.testng.Assert;
+import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -54,6 +59,7 @@ public class TahuClientSyncWithServerTest {
 
 	private TahuClient tahuClient;
 	private FakeSession session;
+	private Semaphore semaphore;
 
 	@BeforeMethod
 	public void setUp() throws Exception {
@@ -61,6 +67,13 @@ public class TahuClientSyncWithServerTest {
 				new MqttServerUrl("tcp://localhost:1883"), null, null, true, 30, new NoOpCallback(), null, false);
 		session = new FakeSession();
 		setClient(session);
+		setField("semaphore", new Semaphore(10, true));
+		setField("lockedMessageSet", ConcurrentHashMap.newKeySet());
+	}
+
+	@AfterMethod
+	public void tearDown() throws Exception {
+		invoke("shutdownPublishBufferDrainThread");
 	}
 
 	@Test(
@@ -114,6 +127,143 @@ public class TahuClientSyncWithServerTest {
 
 		Assert.assertFalse(tahuClient.syncWithServer(TOPIC, STILL_WAITING_MS));
 		Assert.assertEquals(session.sent(), listOf("PUBLISH data/a"), "no UNSUBSCRIBE without the message before it");
+	}
+
+	/** A message above QoS 0 is waited for until the MQTT Server has acknowledged it. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theUnsubscribeWaitsForTheLastMessageAboveQos0ToBeAcknowledged() throws Exception {
+		session.answerUnsubscribe = true;
+		tahuClient.publish("data/a", "a".getBytes(), 1, false);
+
+		AtomicReference<Boolean> result = new AtomicReference<>();
+		Thread caller = syncOnThread(result, 5000);
+		Thread.sleep(STILL_WAITING_MS);
+		Assert.assertEquals(session.sent(), listOf("PUBLISH data/a"),
+				"the UNSUBSCRIBE went out before the message was acknowledged");
+		Assert.assertNull(result.get());
+
+		session.publishTokens.get(0).complete();
+		caller.join();
+
+		Assert.assertEquals(result.get(), Boolean.TRUE);
+		Assert.assertEquals(session.sent(), listOf("PUBLISH data/a", "UNSUBSCRIBE " + TOPIC));
+	}
+
+	/** A message in the publish buffer has not been handed to the MQTT client yet, so nothing is asked before it. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void theUnsubscribeWaitsForThePublishBufferToDrain() throws Exception {
+		session.answerUnsubscribe = true;
+		bufferOneMessage();
+
+		AtomicReference<Boolean> result = new AtomicReference<>();
+		Thread caller = syncOnThread(result, 5000);
+		Thread.sleep(STILL_WAITING_MS);
+		Assert.assertTrue(session.sent().isEmpty(), "sent with a message still buffered: " + session.sent());
+		Assert.assertNull(result.get());
+
+		// A permit lets the buffered message through to the MQTT client, which is then waited for like any other
+		semaphore.release();
+		while (session.sent().isEmpty()) {
+			Thread.sleep(10);
+		}
+		Thread.sleep(STILL_WAITING_MS);
+		Assert.assertEquals(session.sent(), listOf("PUBLISH data/buffered"),
+				"the UNSUBSCRIBE went out before the message was acknowledged");
+		Assert.assertNull(result.get());
+
+		session.publishTokens.get(0).complete();
+		caller.join();
+
+		Assert.assertEquals(result.get(), Boolean.TRUE);
+		Assert.assertEquals(session.sent(), listOf("PUBLISH data/buffered", "UNSUBSCRIBE " + TOPIC));
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void falseWhenThePublishBufferDoesNotDrainInTime() throws Exception {
+		session.answerUnsubscribe = true;
+		bufferOneMessage();
+
+		Assert.assertFalse(tahuClient.syncWithServer(TOPIC, STILL_WAITING_MS));
+		Assert.assertTrue(session.sent().isEmpty(), "sent with a message still buffered: " + session.sent());
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void falseWhenTheSessionIsReplacedWhileThePublishBufferDrains() throws Exception {
+		bufferOneMessage();
+		AtomicReference<Boolean> result = new AtomicReference<>();
+		Thread caller = syncOnThread(result, 5000);
+		Thread.sleep(STILL_WAITING_MS);
+
+		FakeSession next = new FakeSession();
+		next.answerUnsubscribe = true;
+		setClient(next);
+		caller.join();
+
+		Assert.assertEquals(result.get(), Boolean.FALSE);
+		Assert.assertTrue(session.sent().isEmpty() && next.sent().isEmpty(),
+				"sent: " + session.sent() + " / " + next.sent());
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void falseWhenTheConnectionGoesWhileThePublishBufferDrains() throws Exception {
+		bufferOneMessage();
+		AtomicReference<Boolean> result = new AtomicReference<>();
+		Thread caller = syncOnThread(result, 5000);
+		Thread.sleep(STILL_WAITING_MS);
+
+		session.connected = false;
+		caller.join();
+
+		Assert.assertEquals(result.get(), Boolean.FALSE);
+		Assert.assertTrue(session.sent().isEmpty(), "sent: " + session.sent());
+	}
+
+	/**
+	 * The MQTT client wraps an interrupt of a token wait in an MqttException and leaves the flag cleared; the caller
+	 * must still see that it was interrupted.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void anInterruptWhileWaitingForTheLastMessageIsKept() throws Exception {
+		tahuClient.publish("data/a", "a".getBytes(), 0, false);
+
+		assertInterruptIsKept();
+		Assert.assertEquals(session.sent(), listOf("PUBLISH data/a"));
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void anInterruptWhileWaitingForTheUnsubackIsKept() throws Exception {
+		assertInterruptIsKept();
+		Assert.assertEquals(session.sent(), listOf("UNSUBSCRIBE " + TOPIC));
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void anInterruptWhileThePublishBufferDrainsIsKept() throws Exception {
+		bufferOneMessage();
+
+		assertInterruptIsKept();
+		Assert.assertTrue(session.sent().isEmpty(), "sent: " + session.sent());
+	}
+
+	/** A topic filter this client is subscribed to is removed with the answer, and kept without one. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aSubscribedTopicFilterIsRemovedOnlyWhenTheMqttServerAnswered() throws Exception {
+		subscriptions().put(TOPIC, 1);
+
+		Assert.assertFalse(tahuClient.syncWithServer(TOPIC, STILL_WAITING_MS));
+		Assert.assertTrue(tahuClient.getSubscriptions().containsKey(TOPIC), "removed without an UNSUBACK");
+
+		session.answerUnsubscribe = true;
+		Assert.assertTrue(tahuClient.syncWithServer(TOPIC, 2000));
+		Assert.assertFalse(tahuClient.getSubscriptions().containsKey(TOPIC), "kept after the UNSUBACK");
 	}
 
 	@Test(
@@ -197,10 +347,60 @@ public class TahuClientSyncWithServerTest {
 		return caller;
 	}
 
-	private void setClient(FakeSession fakeSession) throws Exception {
-		Field field = TahuClient.class.getDeclaredField("client");
+	/** Calls syncWithServer() on a thread, interrupts it while it waits, and checks what the thread then sees. */
+	private void assertInterruptIsKept() throws Exception {
+		AtomicReference<Boolean> result = new AtomicReference<>();
+		AtomicReference<Boolean> interrupted = new AtomicReference<>();
+		Thread caller = new Thread(() -> {
+			try {
+				result.set(tahuClient.syncWithServer(TOPIC, 5000));
+				interrupted.set(Thread.currentThread().isInterrupted());
+			} catch (TahuException e) {
+				throw new IllegalStateException(e);
+			}
+		}, "sync-caller");
+		caller.setDaemon(true);
+		caller.start();
+		Thread.sleep(STILL_WAITING_MS);
+		Assert.assertNull(result.get(), "returned before it was interrupted");
+
+		caller.interrupt();
+		caller.join();
+
+		Assert.assertEquals(result.get(), Boolean.FALSE);
+		Assert.assertEquals(interrupted.get(), Boolean.TRUE, "the interrupt was lost");
+	}
+
+	/** Leaves one message in the publish buffer: with no in-flight permit a message above QoS 0 is buffered. */
+	private void bufferOneMessage() throws Exception {
+		semaphore = new Semaphore(0, true);
+		setField("semaphore", semaphore);
+		invoke("startPublishBufferDrainThread");
+		Assert.assertNull(tahuClient.publish("data/buffered", "b".getBytes(), 1, false));
+		Assert.assertEquals(tahuClient.getPublishBufferDepth(), 1);
+	}
+
+	private void invoke(String methodName) throws Exception {
+		Method method = TahuClient.class.getDeclaredMethod(methodName);
+		method.setAccessible(true);
+		method.invoke(tahuClient);
+	}
+
+	@SuppressWarnings("unchecked")
+	private Map<String, Integer> subscriptions() throws Exception {
+		Field field = TahuClient.class.getDeclaredField("subscriptions");
 		field.setAccessible(true);
-		field.set(tahuClient, fakeSession);
+		return (Map<String, Integer>) field.get(tahuClient);
+	}
+
+	private void setClient(FakeSession fakeSession) throws Exception {
+		setField("client", fakeSession);
+	}
+
+	private void setField(String name, Object value) throws Exception {
+		Field field = TahuClient.class.getDeclaredField(name);
+		field.setAccessible(true);
+		field.set(tahuClient, value);
 	}
 
 	private static List<String> listOf(String... entries) {
@@ -255,7 +455,10 @@ public class TahuClientSyncWithServerTest {
 		}
 	}
 
-	/** A token that completes when the test says so, and times out as Paho's does. */
+	/**
+	 * A token that completes when the test says so, and times out and takes an interrupt as Paho's does: the
+	 * interrupt is wrapped in an MqttException and the thread's flag is left cleared.
+	 */
 	private static class FakeToken implements IMqttDeliveryToken {
 
 		private final CountDownLatch done = new CountDownLatch(1);
@@ -284,7 +487,6 @@ public class TahuClientSyncWithServerTest {
 					throw new MqttException(MqttException.REASON_CODE_CLIENT_TIMEOUT);
 				}
 			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
 				throw new MqttException(e);
 			}
 			if (exception != null) {

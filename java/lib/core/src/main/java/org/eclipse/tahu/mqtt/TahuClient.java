@@ -1897,6 +1897,14 @@ public class TahuClient implements MqttCallbackExtended {
 	 * Messages published by other threads while this is waiting are not covered, and neither is a QoS > 0 message
 	 * that is still unacknowledged for a reason other than the queue.
 	 *
+	 * The publishes on this client must not overlap each other, as when every publisher holds one lock: only the
+	 * last message handed to the MQTT client is waited for, and of two publishes at QoS 0 that overlap, the one noted
+	 * as last may be the one queued first. The UNSUBSCRIBE could then be answered ahead of the other.
+	 *
+	 * Do not call this on the MQTT client's callback thread - from a message, connection or delivery callback or an
+	 * action listener - or while holding a lock one of those callbacks takes. The MQTT client completes its tokens on
+	 * that thread, so every wait here would last to its timeout and this would then return false.
+	 *
 	 * @param topicFilter the topic filter to unsubscribe from; one this client is not subscribed to. If it is, the
 	 *            subscription is removed as by {@link #unsubscribe(String)}
 	 * @param timeoutMillis the longest to wait, over all three steps
@@ -1950,6 +1958,10 @@ public class TahuClient implements MqttCallbackExtended {
 			// The time ran out or the connection went: either way the MQTT Server has not answered
 			logger.debug("{}: No answer from {} to the UNSUBSCRIBE on {}", getClientId(), mqttServerName, topicFilter,
 					e);
+			if (e.getCause() instanceof InterruptedException) {
+				// The MQTT client wraps an interrupt of its wait and leaves the thread's flag cleared
+				Thread.currentThread().interrupt();
+			}
 			return false;
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
