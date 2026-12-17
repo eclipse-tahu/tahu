@@ -171,6 +171,26 @@ public class TahuClient implements MqttCallbackExtended {
 	 * The Asynchronous MQTT Client and MQTTConnectOptions
 	 */
 	private volatile TahuMqttAsyncClient client = null;
+
+	/*
+	 * The last message handed to the MQTT client, with the session it was handed to. Only syncWithServer() reads it,
+	 * to wait for what the MQTT client still has queued. Written without a lock by every publisher, so with several
+	 * publishing at once it is one of their last messages and not necessarily the last one queued.
+	 */
+	private volatile PublishedMessage lastPublished;
+
+	private static final long SYNC_BUFFER_POLL_MILLIS = 10;
+
+	private static final class PublishedMessage {
+
+		private final TahuMqttAsyncClient session;
+		private final IMqttDeliveryToken token;
+
+		private PublishedMessage(TahuMqttAsyncClient session, IMqttDeliveryToken token) {
+			this.session = session;
+			this.token = token;
+		}
+	}
 	MqttConnectOptions connectOptions = null;
 
 	/*
@@ -1050,7 +1070,9 @@ public class TahuClient implements MqttCallbackExtended {
 			final TahuMqttAsyncClient publishClient = client;
 			try {
 				logger.debug("{}: Publishing with QoS0 on {}, Payload size = {}", getClientId(), topic, payload.length);
-				return publishClient.publish(topic, payload, qos, retained);
+				IMqttDeliveryToken token = publishClient.publish(topic, payload, qos, retained);
+				lastPublished = new PublishedMessage(publishClient, token);
+				return token;
 			} catch (Throwable t) {
 				throw new TahuException(TahuErrorCode.INTERNAL_ERROR, t);
 			}
@@ -1099,9 +1121,11 @@ public class TahuClient implements MqttCallbackExtended {
 				synchronized (messageLock) {
 					logger.debug("{}: Publishing with QoS{} on {}, Payload size = {}", getClientId(), qos, topic,
 							payload.length);
-					IMqttDeliveryToken token = client.publish(topic, payload, qos, retained);
+					final TahuMqttAsyncClient publishClient = client;
+					IMqttDeliveryToken token = publishClient.publish(topic, payload, qos, retained);
 					lockedMessageSet.add(token.getMessageId());
 					handedOff = true;
+					lastPublished = new PublishedMessage(publishClient, token);
 					return token;
 				}
 			} catch (Throwable t) {
@@ -1852,6 +1876,100 @@ public class TahuClient implements MqttCallbackExtended {
 			}
 			subscriptions.remove(topic);
 		}
+	}
+
+	/**
+	 * Waits until the MQTT Server has processed every message this client published before the call.
+	 *
+	 * A publish returns once the message is queued. The message may then wait behind others in the MQTT client, in
+	 * the socket, and in the MQTT Server's own read of the connection, so a caller that hands work from this
+	 * connection to another one - a pool of clients publishing to the same topics - cannot tell when the other
+	 * connection may publish without overtaking it. This asks the MQTT Server, which handles the packets of one
+	 * connection in the order they were sent:
+	 * <ol>
+	 * <li>the publish buffer is left to drain;
+	 * <li>the last message handed to the MQTT client is waited for - written to the socket at QoS 0, acknowledged
+	 * above it. The MQTT client sends anything that is not a PUBLISH ahead of the PUBLISH messages it has queued, so
+	 * the next step alone would overtake them;
+	 * <li>an UNSUBSCRIBE is sent and its UNSUBACK waited for. The MQTT Server answers an UNSUBSCRIBE whether or not
+	 * the topic filter matched a subscription, so this publishes nothing and changes nothing on the MQTT Server.
+	 * </ol>
+	 * Messages published by other threads while this is waiting are not covered, and neither is a QoS > 0 message
+	 * that is still unacknowledged for a reason other than the queue.
+	 *
+	 * The publishes on this client must not overlap each other, as when every publisher holds one lock: only the
+	 * last message handed to the MQTT client is waited for, and of two publishes at QoS 0 that overlap, the one noted
+	 * as last may be the one queued first. The UNSUBSCRIBE could then be answered ahead of the other.
+	 *
+	 * Do not call this on the MQTT client's callback thread - from a message, connection or delivery callback or an
+	 * action listener - or while holding a lock one of those callbacks takes. The MQTT client completes its tokens on
+	 * that thread, so every wait here would last to its timeout and this would then return false.
+	 *
+	 * @param topicFilter the topic filter to unsubscribe from; one this client is not subscribed to. If it is, the
+	 *            subscription is removed as by {@link #unsubscribe(String)}
+	 * @param timeoutMillis the longest to wait, over all three steps
+	 * @return true if the UNSUBACK arrived in time; false if the client is not connected, the time ran out, the
+	 *         connection was lost or the thread was interrupted - the messages may then still be on their way
+	 * @throws TahuException if the topic filter is not valid
+	 */
+	public boolean syncWithServer(String topicFilter, long timeoutMillis) throws TahuException {
+		final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+		final TahuMqttAsyncClient session = client;
+		if (session == null || !session.isConnected()) {
+			return false;
+		}
+
+		try {
+			while (getPublishBufferDepth() > 0) {
+				long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+				if (remaining <= 0 || client != session || !session.isConnected()) {
+					return false;
+				}
+				Thread.sleep(Math.min(SYNC_BUFFER_POLL_MILLIS, remaining));
+			}
+
+			PublishedMessage last = lastPublished;
+			if (last != null && last.session == session && !last.token.isComplete()) {
+				long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+				if (remaining <= 0) {
+					return false;
+				}
+				last.token.waitForCompletion(remaining);
+				if (!last.token.isComplete()) {
+					return false;
+				}
+			}
+
+			long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+			if (remaining <= 0) {
+				return false;
+			}
+			IMqttToken token;
+			try {
+				token = session.unsubscribe(topicFilter);
+			} catch (IllegalArgumentException e) {
+				throw new TahuException(TahuErrorCode.INVALID_ARGUMENT, e);
+			}
+			token.waitForCompletion(remaining);
+			if (!token.isComplete() || token.getException() != null) {
+				return false;
+			}
+		} catch (MqttException e) {
+			// The time ran out or the connection went: either way the MQTT Server has not answered
+			logger.debug("{}: No answer from {} to the UNSUBSCRIBE on {}", getClientId(), mqttServerName, topicFilter,
+					e);
+			if (e.getCause() instanceof InterruptedException) {
+				// The MQTT client wraps an interrupt of its wait and leaves the thread's flag cleared
+				Thread.currentThread().interrupt();
+			}
+			return false;
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			return false;
+		}
+
+		subscriptions.remove(topicFilter);
+		return true;
 	}
 
 	@Override
