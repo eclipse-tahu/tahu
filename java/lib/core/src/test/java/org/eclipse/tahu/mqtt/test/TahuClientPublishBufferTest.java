@@ -2776,10 +2776,10 @@ public class TahuClientPublishBufferTest {
 
 		// What the drain still holds on its stack when publishWithPermit() throws
 		Class<?> bufferedPublishClass = Class.forName("org.eclipse.tahu.mqtt.TahuClient$BufferedPublish");
-		Constructor<?> ctor =
-				bufferedPublishClass.getDeclaredConstructor(String.class, byte[].class, int.class, boolean.class);
+		Constructor<?> ctor = bufferedPublishClass.getDeclaredConstructor(String.class, byte[].class, int.class,
+				boolean.class, boolean.class);
 		ctor.setAccessible(true);
-		Object attempted = ctor.newInstance(LWT_TOPIC, "death".getBytes(), 1, true);
+		Object attempted = ctor.newInstance(LWT_TOPIC, "death".getBytes(), 1, true, false);
 		Object retiredDrain = get(tahuClient, "publishBufferDrain");
 
 		// The disconnect that wins the monitor in the gap, then the next session
