@@ -24,13 +24,24 @@ public final class UnacknowledgedPublish {
 	private final int qos;
 	private final boolean retained;
 	private final boolean sent;
+	private final long publishedTime;
 
+	/** As the other constructor, published now. */
 	public UnacknowledgedPublish(String topic, byte[] payload, int qos, boolean retained, boolean sent) {
+		this(topic, payload, qos, retained, sent, System.currentTimeMillis());
+	}
+
+	/**
+	 * @param publishedTime when the application published the message, in milliseconds since the epoch
+	 */
+	public UnacknowledgedPublish(String topic, byte[] payload, int qos, boolean retained, boolean sent,
+			long publishedTime) {
 		this.topic = topic;
 		this.payload = payload;
 		this.qos = qos;
 		this.retained = retained;
 		this.sent = sent;
+		this.publishedTime = publishedTime;
 	}
 
 	public String getTopic() {
@@ -61,9 +72,19 @@ public final class UnacknowledgedPublish {
 		return sent;
 	}
 
+	/**
+	 * @return when the application published the message, in milliseconds since the epoch: when it called
+	 *         {@link TahuClient#publish(String, byte[], int, boolean)}, also for a message that then waited in the
+	 *         publish buffer. An application can tell from it how old a message is before publishing it again
+	 */
+	public long getPublishedTime() {
+		return publishedTime;
+	}
+
 	@Override
 	public String toString() {
 		return "UnacknowledgedPublish [topic=" + topic + ", payloadLength=" + (payload == null ? 0 : payload.length)
-				+ ", qos=" + qos + ", retained=" + retained + ", sent=" + sent + "]";
+				+ ", qos=" + qos + ", retained=" + retained + ", sent=" + sent + ", publishedTime="
+				+ publishedTime + "]";
 	}
 }

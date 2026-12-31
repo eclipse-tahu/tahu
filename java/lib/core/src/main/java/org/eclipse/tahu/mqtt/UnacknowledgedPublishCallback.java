@@ -40,8 +40,12 @@ public interface UnacknowledgedPublishCallback {
 	 * it twice, at QoS 2 as well, because it goes out as a new message and not as a retransmission. A QoS 2 message
 	 * the MQTT Server has confirmed receiving, but whose exchange was not finished, is among them.
 	 *
-	 * Called on the thread that ended the connection, which may be one of the MQTT client's own. An implementation
-	 * must not block, and must not publish on, connect or disconnect this client from within the call.
+	 * A message carries no record of when it was first published, and the next connection may be made long after. An
+	 * application should not publish a command or a write again unless it is still wanted by then.
+	 *
+	 * Called on the thread that ended the connection, which may be one of the MQTT client's own. A client makes these
+	 * calls one at a time, never on two threads at once. An implementation must not block, and must not publish on,
+	 * connect or disconnect this client from within the call.
 	 *
 	 * @param mqttServerName the MQTT Server name
 	 * @param mqttServerUrl the MQTT Server URL

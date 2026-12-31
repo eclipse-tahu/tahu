@@ -27,7 +27,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.eclipse.tahu.mqtt.ClientCallback;
@@ -262,6 +265,55 @@ public class TahuClientUnacknowledgedPublishTest {
 		Assert.assertEquals(events, Arrays.asList("handedBack 2", "connectionLost"));
 		Assert.assertEquals(tahuClient.getPublishBufferDiscardedMessageCount(), 0,
 				"a message handed back is not a discarded one");
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aMessageCarriesTheTimeTheApplicationPublishedItAlsoAfterWaitingInTheBuffer() throws Exception {
+		server.holdAcknowledgements = true;
+		server.acknowledgeFirst = 1;
+		connect(true, true, 1);
+
+		long before = System.currentTimeMillis();
+		Assert.assertNotNull(tahuClient.publish(TOPIC, payload(1), 1, false));
+		Assert.assertNull(tahuClient.publish(TOPIC, payload(2), 1, false), "the window is full, so this is buffered");
+		Assert.assertNull(tahuClient.publish(TOPIC, payload(3), 1, false));
+		long after = System.currentTimeMillis();
+		server.awaitPublishes(1);
+		// Long enough to tell the time a message was published from the time it left the buffer
+		Thread.sleep(500);
+		// The one acknowledgement lets the second message out of the buffer; the third stays in it
+		server.releaseAcknowledgements();
+		server.awaitPublishes(2);
+		server.dropConnection();
+		awaitEvent("connectionLost");
+
+		Assert.assertEquals(payloads(handedBack), Arrays.asList("m2", "m3"));
+		Assert.assertTrue(handedBack.get(0).isSent(), "sent from the buffer, half a second after it was published");
+		Assert.assertFalse(handedBack.get(1).isSent());
+		for (UnacknowledgedPublish message : new ArrayList<>(handedBack)) {
+			Assert.assertTrue(message.getPublishedTime() >= before && message.getPublishedTime() <= after,
+					message + " was published between " + before + " and " + after);
+		}
+	}
+
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aMessageSentAtOnceCarriesTheTimeItWasPublished() throws Exception {
+		connect(true, true);
+
+		long before = System.currentTimeMillis();
+		tahuClient.publish(TOPIC, payload(1), 1, false);
+		long after = System.currentTimeMillis();
+		server.awaitPublishes(1);
+		Thread.sleep(200);
+		server.dropConnection();
+		awaitEvent("connectionLost");
+
+		Assert.assertEquals(payloads(handedBack), Arrays.asList("m1"));
+		long publishedTime = handedBack.get(0).getPublishedTime();
+		Assert.assertTrue(publishedTime >= before && publishedTime <= after,
+				handedBack.get(0) + " was published between " + before + " and " + after);
 	}
 
 	@Test(
@@ -657,6 +709,428 @@ public class TahuClientUnacknowledgedPublishTest {
 	}
 
 	/**
+	 * With Clean Session off, a connection lost while the connect loop is still running leaves its messages with the
+	 * MQTT client. An application that connects again before the loop does replaces that MQTT client, so they are
+	 * handed back then: once, although more than one teardown of that client looks for them.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aConnectThatReplacesAnMqttClientLostInsideTheConnectLoopHandsBackOnce() throws Exception {
+		connectWithAutoReconnect(false);
+
+		tahuClient.publish(TOPIC, payload(1), 1, false);
+		server.awaitPublishes(1);
+		server.dropConnection();
+		awaitEvent("connectionLost");
+		assertLostInsideTheConnectLoop();
+		Assert.assertTrue(handedBack.isEmpty(), "handed back at the loss: " + payloads(handedBack));
+
+		tahuClient.connect();
+		server.awaitConnections(2);
+		awaitConnected();
+		Assert.assertEquals(payloads(handedBack), Collections.singletonList("m1"));
+
+		tahuClient.setAutoReconnect(false);
+		tahuClient.disconnect(0, 1, false, false, false);
+		Assert.assertEquals(payloads(handedBack), Collections.singletonList("m1"));
+		Assert.assertEquals(server.publishes(), Collections.singletonList("m1"), "not sent again by the MQTT client");
+	}
+
+	/**
+	 * The connect thread closes whatever MQTT client it finds before it builds the next one. One that was lost
+	 * inside the connect loop with Clean Session off still holds its messages, and nothing sends them once it is
+	 * closed.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void anMqttClientClosedForTheNextConnectHandsBackWhatItStillHolds() throws Exception {
+		connectWithAutoReconnect(false);
+
+		tahuClient.publish(TOPIC, payload(1), 1, false);
+		server.awaitPublishes(1);
+		server.dropConnection();
+		awaitEvent("connectionLost");
+		assertLostInsideTheConnectLoop();
+		Assert.assertTrue(handedBack.isEmpty(), "handed back at the loss: " + payloads(handedBack));
+
+		// What the connect thread does first, with the lost MQTT client still in place
+		invokePrivate("discardClientForReconnect");
+		Assert.assertEquals(payloads(handedBack), Collections.singletonList("m1"));
+
+		// The connect loop then ends for the same MQTT client, and has nothing left to hand back
+		Thread connectThread = connectThread();
+		tahuClient.setAutoReconnect(false);
+		tahuClient.disconnect(0, 1, false, false, false);
+		connectThread.join(WAIT_MS);
+		Assert.assertFalse(connectThread.isAlive(), "the connect loop is still running");
+		Assert.assertEquals(payloads(handedBack), Collections.singletonList("m1"));
+	}
+
+	/**
+	 * A connect loop that gives up leaves an MQTT client that nothing will reconnect. With Clean Session off the
+	 * messages of a connection lost inside the loop are still with that client, so they are handed back when the loop
+	 * ends. The loop is ended here as a disconnect ends it, by interrupting its thread, but without the disconnect:
+	 * that closes the MQTT client afterwards and would hand the messages back itself.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aConnectLoopThatEndsWithItsConnectionLostHandsBackWhatTheMqttClientStillHolds() throws Exception {
+		connectWithAutoReconnect(false);
+
+		tahuClient.publish(TOPIC, payload(1), 1, false);
+		server.awaitPublishes(1);
+		server.dropConnection();
+		awaitEvent("connectionLost");
+		assertLostInsideTheConnectLoop();
+		Assert.assertTrue(handedBack.isEmpty(), "handed back at the loss: " + payloads(handedBack));
+
+		Thread connectThread = connectThread();
+		connectThread.interrupt();
+		connectThread.join(WAIT_MS);
+		Assert.assertFalse(connectThread.isAlive(), "the connect loop is still running");
+
+		Assert.assertEquals(payloads(handedBack), Collections.singletonList("m1"));
+		Assert.assertEquals(events, Arrays.asList("connectionLost", "handedBack 1"));
+		Assert.assertEquals(server.publishes(), Collections.singletonList("m1"), "the loop must not have reconnected");
+
+		// The disconnect closes the same MQTT client, and has nothing left to hand back
+		tahuClient.setAutoReconnect(false);
+		tahuClient.disconnect(0, 1, false, false, false);
+		Assert.assertEquals(payloads(handedBack), Collections.singletonList("m1"));
+	}
+
+	/**
+	 * A drain holds its permit, and has yet to take the head of the publish buffer, when its connection is lost. The
+	 * teardown retires it and hands back, and the application connects again. The retired drain then takes the head
+	 * of the buffer, which by now is the next connection's, and cannot send it. That message is not put back, and no
+	 * teardown is coming to hand it back, so the retired drain's own thread does. Through the real drain: only the
+	 * moment it goes on from its permit is held, by a semaphore that waits for the test.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aRetiredDrainsOwnThreadHandsBackTheMessageItGivesUpAfterTheTeardownHasHandedBack() throws Exception {
+		server.holdAcknowledgements = true;
+		server.acknowledgeFirst = 1;
+		connect(true, true, 1);
+		GatedSemaphore gated = new GatedSemaphore(1);
+		Field semaphoreField = TahuClient.class.getDeclaredField("semaphore");
+		semaphoreField.setAccessible(true);
+		semaphoreField.set(tahuClient, gated);
+
+		Assert.assertNotNull(tahuClient.publish(TOPIC, payload(1), 1, false));
+		Assert.assertNull(tahuClient.publish(TOPIC, payload(2), 1, false), "the window is full, so this is buffered");
+		server.awaitPublishes(1);
+		// The acknowledgement gives the drain its permit, and the drain is held there
+		server.releaseAcknowledgements();
+		Assert.assertTrue(gated.holding.await(WAIT_MS, TimeUnit.MILLISECONDS), "the drain never took its permit");
+
+		// The loss retires the drain and hands back what it had not taken from the buffer
+		server.acknowledgeFirst = 0;
+		server.dropConnection();
+		awaitEvent("connectionLost");
+		Assert.assertEquals(payloads(handedBack), Collections.singletonList("m2"));
+
+		tahuClient.connect();
+		server.awaitConnections(2);
+		awaitConnected();
+		Assert.assertNotNull(tahuClient.publish(TOPIC, payload(3), 1, false));
+		// The MQTT client refuses a topic with a wildcard in it, which the publish buffer took without looking
+		Assert.assertNull(tahuClient.publish("unacked/#", payload(4), 1, false),
+				"the window is full, so this is buffered");
+		server.awaitPublishes(2);
+		Assert.assertEquals(payloads(handedBack), Collections.singletonList("m2"));
+
+		gated.gate.countDown();
+		awaitHandedBack(2);
+
+		Assert.assertEquals(payloads(handedBack), Arrays.asList("m2", "m4"));
+		Assert.assertFalse(handedBack.get(1).isSent());
+		Assert.assertTrue(tahuClient.isConnected(), "handed back without the connection ending");
+		Assert.assertEquals(events, Arrays.asList("handedBack 1", "connectionLost", "handedBack 1"));
+		Assert.assertEquals(server.publishes(), Arrays.asList("m1", "m3"));
+		Assert.assertEquals(tahuClient.getPublishBufferDiscardedMessageCount(), 0,
+				"a message handed back is not a discarded one");
+	}
+
+	/**
+	 * A message can be left in the publish buffer after the teardown of its connection has handed back. The next
+	 * connect discards the buffer before it has a connection to publish on, and hands back what it discarded then.
+	 * The message is left here from inside the callback of the teardown's own hand-back, which is after the last
+	 * moment that hand-back could have taken it.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aMessageLeftBehindAfterTheTeardownIsHandedBackBeforeTheNextConnectionIsMade() throws Exception {
+		connect(true, false);
+		tahuClient.setUnacknowledgedPublishCallback((mqttServerName, mqttServerUrl, clientId, messages) -> {
+			handedBack.addAll(messages);
+			events.add("handedBack " + messages.size() + " with " + server.connections() + " connected");
+			if (handedBack.size() == 1) {
+				leaveInThePublishBuffer(2);
+			}
+		});
+
+		tahuClient.publish(TOPIC, payload(1), 1, false);
+		server.awaitPublishes(1);
+		tahuClient.connect();
+		server.awaitConnections(2);
+		awaitConnected();
+
+		Assert.assertEquals(payloads(handedBack), Arrays.asList("m1", "m2"));
+		Assert.assertFalse(handedBack.get(1).isSent());
+		Assert.assertEquals(events, Arrays.asList("handedBack 1 with 1 connected", "handedBack 1 with 1 connected"),
+				"the application must have the message before there is a new connection to publish on");
+		Assert.assertEquals(tahuClient.getPublishBufferDiscardedMessageCount(), 0,
+				"a message handed back is not a discarded one");
+		Assert.assertEquals(server.publishes(), Collections.singletonList("m1"),
+				"nothing may be sent on a connection it was not published on");
+	}
+
+	/**
+	 * A lost connection's publish buffer is discarded before its messages are handed back, and whichever hand-back
+	 * runs first takes what was discarded. The messages that connection had sent are older, so they are kept with
+	 * the discarded ones, ahead of them, and are not handed back a second time for the connection itself.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aHandBackThatRunsAheadOfALostConnectionsOwnStillHasItsSentMessagesFirst() throws Exception {
+		connect(true, true, 1);
+
+		Assert.assertNotNull(tahuClient.publish(TOPIC, payload(1), 1, false));
+		Assert.assertNull(tahuClient.publish(TOPIC, payload(2), 1, false), "the window is full, so this is buffered");
+		Assert.assertNull(tahuClient.publish(TOPIC, payload(3), 1, false));
+		server.awaitPublishes(1);
+		Object session = session();
+
+		// The first half of what a loss does, then the hand-back a drain thread makes for a message it gave up
+		Method shutdownForLostSession = TahuClient.class.getDeclaredMethod("shutdownPublishBufferDrainForLostSession",
+				session.getClass());
+		shutdownForLostSession.setAccessible(true);
+		shutdownForLostSession.invoke(tahuClient, session);
+		handBack(null, "a buffered publish could not be sent");
+
+		Assert.assertEquals(payloads(handedBack), Arrays.asList("m1", "m2", "m3"));
+		Assert.assertTrue(handedBack.get(0).isSent());
+		Assert.assertFalse(handedBack.get(1).isSent());
+		Assert.assertEquals(events, Collections.singletonList("handedBack 3"));
+
+		// The second half of the loss, and then the loss itself
+		handBack(session, "the connection was lost");
+		server.dropConnection();
+		awaitEvent("connectionLost");
+
+		Assert.assertEquals(payloads(handedBack), Arrays.asList("m1", "m2", "m3"));
+		Assert.assertEquals(events, Arrays.asList("handedBack 3", "connectionLost"));
+		Assert.assertEquals(tahuClient.getPublishBufferDiscardedMessageCount(), 0);
+	}
+
+	/**
+	 * The message a retired drain was sending is older than the rest of the buffer and newer than what the lost
+	 * connection had sent, so it is kept between them.
+	 */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void aMessageARetiredDrainWasSendingIsKeptBehindWhatTheLostConnectionHadSent() throws Exception {
+		connect(true, true, 1);
+
+		Assert.assertNotNull(tahuClient.publish(TOPIC, payload(1), 1, false));
+		Assert.assertNull(tahuClient.publish(TOPIC, payload(3), 1, false), "the window is full, so this is buffered");
+		server.awaitPublishes(1);
+		Object session = session();
+		Field drainField = TahuClient.class.getDeclaredField("publishBufferDrain");
+		drainField.setAccessible(true);
+		Object retiredDrain = drainField.get(tahuClient);
+
+		Method shutdownForLostSession = TahuClient.class.getDeclaredMethod("shutdownPublishBufferDrainForLostSession",
+				session.getClass());
+		shutdownForLostSession.setAccessible(true);
+		shutdownForLostSession.invoke(tahuClient, session);
+		// The drain giving up the message that was ahead of m3, before the loss has handed back
+		Method requeueOrDrop = TahuClient.class.getDeclaredMethod("requeueOrDrop", bufferedPublishClass(),
+				Throwable.class, retiredDrain.getClass());
+		requeueOrDrop.setAccessible(true);
+		Assert.assertEquals(requeueOrDrop.invoke(tahuClient, bufferedPublish(2), new RuntimeException("send failed"),
+				retiredDrain), 0L);
+		handBack(session, "the connection was lost");
+
+		Assert.assertEquals(payloads(handedBack), Arrays.asList("m1", "m2", "m3"));
+		Assert.assertEquals(events, Collections.singletonList("handedBack 3"));
+	}
+
+	/** Two connections can end at once, on two threads. The application is still called by one at a time. */
+	@Test(
+			timeOut = TIMEOUT_MS)
+	public void twoHandBacksAtOnceCallTheApplicationOneAtATime() throws Exception {
+		connect(true, false, 1);
+		CountDownLatch firstCallStarted = new CountDownLatch(1);
+		CountDownLatch letFirstCallReturn = new CountDownLatch(1);
+		AtomicInteger callsRunning = new AtomicInteger();
+		AtomicInteger mostCallsRunning = new AtomicInteger();
+		tahuClient.setUnacknowledgedPublishCallback((mqttServerName, mqttServerUrl, clientId, messages) -> {
+			int running = callsRunning.incrementAndGet();
+			mostCallsRunning.accumulateAndGet(running, Math::max);
+			events.add("call started");
+			firstCallStarted.countDown();
+			awaitUninterruptibly(letFirstCallReturn);
+			handedBack.addAll(messages);
+			events.add("call returned");
+			callsRunning.decrementAndGet();
+		});
+
+		Assert.assertNotNull(tahuClient.publish(TOPIC, payload(1), 1, false));
+		Assert.assertNull(tahuClient.publish(TOPIC, payload(2), 1, false), "the window is full, so this is buffered");
+		server.awaitPublishes(1);
+		Object session = session();
+		// The buffered message is now kept to hand back, and the sent one is still with its connection
+		invokePrivate("shutdownPublishBufferDrainThread");
+
+		List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
+		Thread first = handBackThread(null, "first", failures);
+		Thread second = handBackThread(session, "second", failures);
+		first.start();
+		Assert.assertTrue(firstCallStarted.await(WAIT_MS, TimeUnit.MILLISECONDS), "the first call never started");
+		second.start();
+
+		// The second has nowhere to wait but behind the first. Given time to show that it does wait there
+		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WAIT_MS);
+		while (second.getState() != Thread.State.BLOCKED && mostCallsRunning.get() < 2) {
+			Assert.assertTrue(System.nanoTime() < deadline, "the second hand-back neither waited nor called");
+			Thread.sleep(10);
+		}
+		Thread.sleep(250);
+		Assert.assertEquals(events, Collections.singletonList("call started"),
+				"the second call started while the first was running");
+
+		letFirstCallReturn.countDown();
+		first.join(WAIT_MS);
+		second.join(WAIT_MS);
+		Assert.assertTrue(failures.isEmpty(), "a hand-back failed: " + failures);
+		Assert.assertEquals(mostCallsRunning.get(), 1);
+		Assert.assertEquals(events, Arrays.asList("call started", "call returned", "call started", "call returned"));
+		Assert.assertEquals(payloads(handedBack), Arrays.asList("m2", "m1"));
+	}
+
+	private Thread handBackThread(Object session, String name, List<Throwable> failures) {
+		Thread thread = new Thread(() -> {
+			try {
+				handBack(session, name);
+			} catch (Throwable t) {
+				failures.add(t);
+			}
+		}, "hand-back-" + name);
+		thread.setDaemon(true);
+		return thread;
+	}
+
+	private static void awaitUninterruptibly(CountDownLatch latch) {
+		boolean interrupted = false;
+		while (true) {
+			try {
+				latch.await();
+				break;
+			} catch (InterruptedException e) {
+				interrupted = true;
+			}
+		}
+		if (interrupted) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	/** Connects with auto reconnect on and a connect loop that is still running long after the connection is up. */
+	private void connectWithAutoReconnect(boolean cleanSession) throws Exception {
+		tahuClient = new TahuClient(new MqttClientId("unacked-test", false), new MqttServerName("stand-in"),
+				new MqttServerUrl("tcp://localhost:" + server.port()), null, null, cleanSession, 30, new Callback(),
+				null, false);
+		tahuClient.setUnacknowledgedPublishCallback(new Recorder());
+		tahuClient.setAutoReconnect(true);
+		// The connect loop sleeps this long after each attempt before it looks again: the loss falls inside it
+		tahuClient.setConnectRetryInterval(RETRY_INTERVAL_MS);
+		tahuClient.connect();
+		awaitConnected();
+	}
+
+	private Thread connectThread() throws Exception {
+		Field connectRunnableThread = TahuClient.class.getDeclaredField("connectRunnableThread");
+		connectRunnableThread.setAccessible(true);
+		return (Thread) connectRunnableThread.get(tahuClient);
+	}
+
+	/** The MQTT client of the current connection. */
+	private Object session() throws Exception {
+		Field clientField = TahuClient.class.getDeclaredField("client");
+		clientField.setAccessible(true);
+		return clientField.get(tahuClient);
+	}
+
+	private void handBack(Object session, String reason) throws Exception {
+		Method handBack = TahuClient.class.getDeclaredMethod("handBackUnacknowledged",
+				Class.forName("org.eclipse.tahu.mqtt.TahuMqttAsyncClient"), String.class);
+		handBack.setAccessible(true);
+		handBack.invoke(tahuClient, session, reason);
+	}
+
+	private static Class<?> bufferedPublishClass() throws Exception {
+		return Class.forName("org.eclipse.tahu.mqtt.TahuClient$BufferedPublish");
+	}
+
+	private static Object bufferedPublish(int index) throws Exception {
+		Constructor<?> ctor = bufferedPublishClass().getDeclaredConstructor(String.class, byte[].class, int.class,
+				boolean.class, boolean.class);
+		ctor.setAccessible(true);
+		return ctor.newInstance(TOPIC, payload(index), 1, false, true);
+	}
+
+	/** Puts a message at the end of the publish buffer, as a publish that found the window full does. */
+	private void leaveInThePublishBuffer(int index) {
+		try {
+			Field lockField = TahuClient.class.getDeclaredField("publishOrderLock");
+			lockField.setAccessible(true);
+			Method bufferAddLast = TahuClient.class.getDeclaredMethod("bufferAddLast", bufferedPublishClass());
+			bufferAddLast.setAccessible(true);
+			synchronized (lockField.get(tahuClient)) {
+				bufferAddLast.invoke(tahuClient, bufferedPublish(index));
+			}
+		} catch (Exception e) {
+			throw new IllegalStateException(e);
+		}
+	}
+
+	private void awaitHandedBack(int count) throws Exception {
+		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WAIT_MS);
+		while (handedBack.size() < count) {
+			Assert.assertTrue(System.nanoTime() < deadline, "only " + payloads(handedBack) + " handed back in time");
+			Thread.sleep(10);
+		}
+	}
+
+	/**
+	 * An in-flight window whose timed acquire, which only the drain thread uses, waits for the test once it has its
+	 * permit. A teardown interrupts the drain thread; the wait keeps the interrupt for the drain to find.
+	 */
+	private static class GatedSemaphore extends Semaphore {
+
+		private static final long serialVersionUID = 1L;
+
+		private final CountDownLatch holding = new CountDownLatch(1);
+		private final CountDownLatch gate = new CountDownLatch(1);
+
+		private GatedSemaphore(int permits) {
+			super(permits, true);
+		}
+
+		@Override
+		public boolean tryAcquire(long timeout, TimeUnit unit) throws InterruptedException {
+			boolean acquired = super.tryAcquire(timeout, unit);
+			if (acquired) {
+				holding.countDown();
+				awaitUninterruptibly(gate);
+			}
+			return acquired;
+		}
+	}
+
+	/**
 	 * That the connect loop was still running when the connection was lost, which is the case these tests are of.
 	 * The loop sleeps {@link #RETRY_INTERVAL_MS} after it connects, so only a test thread stalled for that long
 	 * between the connect and the loss can miss it - and then this says so, where the test would otherwise fail on
@@ -800,6 +1274,10 @@ public class TahuClientUnacknowledgedPublishTest {
 
 		private synchronized int publishCountAboveQos0() {
 			return publishCountAboveQos0;
+		}
+
+		private synchronized int connections() {
+			return connections;
 		}
 
 		private synchronized void awaitPublishes(int count) throws InterruptedException {

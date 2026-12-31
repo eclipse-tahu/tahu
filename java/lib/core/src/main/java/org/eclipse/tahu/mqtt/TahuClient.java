@@ -352,6 +352,13 @@ public class TahuClient implements MqttCallbackExtended {
 	 */
 	private long handBackRuns;
 
+	/*
+	 * Held while messages are taken and given to the UnacknowledgedPublishCallback, so two sessions ending at once
+	 * neither call it on two threads nor give it newer messages ahead of older ones. Never taken while holding
+	 * clientLock, publishOrderLock or messageLock; publishOrderLock is taken inside it.
+	 */
+	private final Object handBackLock = new Object();
+
 	private PublishBufferDrain publishBufferDrain;
 	private Thread publishBufferDrainThread;
 
@@ -604,7 +611,9 @@ public class TahuClient implements MqttCallbackExtended {
 	 * {@link #asyncPublish(String, byte[], int, boolean)}: the ones that reached the MQTT client, and the ones
 	 * discarded from the publish buffer, which are then not counted by
 	 * {@link #getPublishBufferDiscardedMessageCount()}. Not the BIRTH and LWT messages this client publishes for
-	 * itself, which belong to the connection that ended.
+	 * itself, which belong to the connection that ended. Only {@link #publish(String, byte[], int, boolean, boolean)}
+	 * can leave a single message out: one published with {@link #asyncPublish(String, byte[], int, boolean)} is
+	 * always handed back.
 	 *
 	 * Each noted message keeps its payload referenced until it is acknowledged, up to
 	 * {@link #getMaxInflightMessages()} of them.
@@ -1070,6 +1079,9 @@ public class TahuClient implements MqttCallbackExtended {
 	 *        speak for the connection they were sent on, and one published again later would report a state that has
 	 *        passed. An application passes false for the same reason - for a message it builds again on its next
 	 *        connection anyway, such as a current value it publishes whenever it comes online.
+	 *
+	 *        The BIRTH and LWT messages go through this method directly. A subclass that overrides
+	 *        {@link #publish(String, byte[], int, boolean)} to see every publish must override this one as well.
 	 */
 	public IMqttDeliveryToken publish(String topic, byte[] payload, int qos, boolean retained, boolean handBack)
 			throws TahuException {
@@ -1163,7 +1175,8 @@ public class TahuClient implements MqttCallbackExtended {
 
 			logger.trace("{}: Took permit in publish - available permits remaining: {}", getClientId(),
 					permitHolder.availablePermits());
-			return publishWithPermit(permitHolder, topic, payload, qos, retained, handBack);
+			return publishWithPermit(permitHolder, topic, payload, qos, retained, handBack,
+					System.currentTimeMillis());
 		}
 	}
 
@@ -1177,7 +1190,7 @@ public class TahuClient implements MqttCallbackExtended {
 	 * Must be called holding {@link #publishOrderLock}.
 	 */
 	private IMqttDeliveryToken publishWithPermit(Semaphore permitHolder, String topic, byte[] payload, int qos,
-			boolean retained, boolean handBack) throws TahuException {
+			boolean retained, boolean handBack, long publishedTime) throws TahuException {
 		// Reentrant - every caller already holds this. Taken explicitly so publish ordering cannot be bypassed.
 		synchronized (publishOrderLock) {
 			boolean handedOff = false;
@@ -1194,7 +1207,7 @@ public class TahuClient implements MqttCallbackExtended {
 						// Noted on the client it was sent on, so it is handed back when that connection ends and
 						// only then
 						publishClient.trackUnacknowledged(token,
-								new UnacknowledgedPublish(topic, payload, qos, retained, true));
+								new UnacknowledgedPublish(topic, payload, qos, retained, true, publishedTime));
 					}
 					return token;
 				}
@@ -1281,9 +1294,18 @@ public class TahuClient implements MqttCallbackExtended {
 			return false;
 		}
 		UnacknowledgedPublish kept =
-				new UnacknowledgedPublish(message.topic, message.payload, message.qos, message.retained, false);
+				new UnacknowledgedPublish(message.topic, message.payload, message.qos, message.retained, false,
+						message.publishedTime);
 		if (first) {
-			discardedToHandBack.add(0, kept);
+			// Behind the ones the session had sent, which a lost session's teardown keeps here too and are older
+			int at = 0;
+			for (int i = discardedToHandBack.size() - 1; i >= 0; i--) {
+				if (discardedToHandBack.get(i).isSent()) {
+					at = i + 1;
+					break;
+				}
+			}
+			discardedToHandBack.add(at, kept);
 		} else {
 			discardedToHandBack.add(kept);
 		}
@@ -1416,6 +1438,9 @@ public class TahuClient implements MqttCallbackExtended {
 		/* Whether the message is handed back if it is sent and its connection then ends before it is acknowledged. */
 		private final boolean handBack;
 
+		/* When the application published the message, which is when it was buffered. */
+		private final long publishedTime = System.currentTimeMillis();
+
 		/*
 		 * Send attempts made so far. Paho only retries messages it has accepted; a throw from its publish() means the
 		 * message never entered its outbound queue or persistence, so nothing else will resend it.
@@ -1506,6 +1531,10 @@ public class TahuClient implements MqttCallbackExtended {
 					return;
 				}
 				logger.debug("{}: Stopping the publish buffer drain thread - its session was lost", getClientId());
+				// The messages the lost session had sent are older than the ones its buffer is about to give up.
+				// Kept ahead of them in this one critical section, so whichever hand-back runs first has them in
+				// order
+				discardedToHandBack.addAll(session.takeUnacknowledged());
 				drainThread = stopPublishBufferDrain();
 			}
 			if (drainThread != null) {
@@ -1830,7 +1859,7 @@ public class TahuClient implements MqttCallbackExtended {
 							attempted = head;
 							permitOwnershipTransferred = true;
 							publishWithPermit(permitHolder, head.topic, head.payload, head.qos, head.retained,
-									head.handBack);
+									head.handBack, head.publishedTime);
 
 							attempted = null;
 							if (publishBuffer.isEmpty()) {
@@ -2483,44 +2512,56 @@ public class TahuClient implements MqttCallbackExtended {
 	 * several ways a session can end never hand the same message back twice.
 	 *
 	 * Must be called without {@link #clientLock}, {@link #publishOrderLock} or {@link #messageLock}: the callback is
-	 * the application's code.
+	 * the application's code. Calls are made one at a time, under {@link #handBackLock}.
 	 *
 	 * @param session the session that ended, or null to hand back only what the publish buffer discarded
 	 */
 	private void handBackUnacknowledged(TahuMqttAsyncClient session, String reason) {
 		try {
-			List<UnacknowledgedPublish> messages =
-					session != null ? session.takeUnacknowledged() : new ArrayList<UnacknowledgedPublish>();
-			synchronized (publishOrderLock) {
-				messages.addAll(discardedToHandBack);
-				discardedToHandBack.clear();
-				handBackRuns++;
-			}
-			if (messages.isEmpty()) {
-				return;
-			}
-
-			UnacknowledgedPublishCallback handBackCallback = unacknowledgedPublishCallback;
-			if (handBackCallback == null) {
-				// The ones kept from the publish buffer were not counted as discarded when they were kept, and now
-				// they are lost after all
-				int neverSent = 0;
-				for (UnacknowledgedPublish message : messages) {
-					if (!message.isSent()) {
-						neverSent++;
-					}
-				}
+			synchronized (handBackLock) {
+				List<UnacknowledgedPublish> messages = new ArrayList<>();
 				synchronized (publishOrderLock) {
-					publishBufferDiscardedMessageCount += neverSent;
+					// Kept from an earlier discard first: a lost session's own sent messages are among them
+					messages.addAll(discardedToHandBack);
+					discardedToHandBack.clear();
+					if (session != null) {
+						// Under the lock a publish is noted under, so none is noted between the two
+						List<UnacknowledgedPublish> sent = session.takeUnacknowledged();
+						int at = 0;
+						while (at < messages.size() && messages.get(at).isSent()) {
+							at++;
+						}
+						messages.addAll(at, sent);
+					}
+					handBackRuns++;
 				}
-				logger.warn("{}: {} unacknowledged publishes are lost - {} and the callback for them has been removed",
-						getClientId(), messages.size(), reason);
-				return;
-			}
+				if (messages.isEmpty()) {
+					return;
+				}
 
-			logger.info("{}: Handing back {} unacknowledged publishes - {}", getClientId(), messages.size(), reason);
-			handBackCallback.publishesUnacknowledged(getMqttServerName(), getMqttServerUrl(), getClientId(),
-					Collections.unmodifiableList(messages));
+				UnacknowledgedPublishCallback handBackCallback = unacknowledgedPublishCallback;
+				if (handBackCallback == null) {
+					// The ones kept from the publish buffer were not counted as discarded when they were kept, and
+					// now they are lost after all
+					int neverSent = 0;
+					for (UnacknowledgedPublish message : messages) {
+						if (!message.isSent()) {
+							neverSent++;
+						}
+					}
+					synchronized (publishOrderLock) {
+						publishBufferDiscardedMessageCount += neverSent;
+					}
+					logger.warn("{}: {} unacknowledged publishes are lost - {} and the callback for them has been "
+							+ "removed", getClientId(), messages.size(), reason);
+					return;
+				}
+
+				logger.info("{}: Handing back {} unacknowledged publishes - {}", getClientId(), messages.size(),
+						reason);
+				handBackCallback.publishesUnacknowledged(getMqttServerName(), getMqttServerUrl(), getClientId(),
+						Collections.unmodifiableList(messages));
+			}
 		} catch (Throwable t) {
 			// The callers are ending or starting a session, and neither may fail for the application's sake
 			logger.error("{}: Failed to hand back unacknowledged publishes - {}", getClientId(), reason, t);
