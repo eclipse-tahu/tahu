@@ -130,7 +130,7 @@ public class TahuMqttAsyncClientUnacknowledgedTest {
 				IMqttDeliveryToken.class, UnacknowledgedPublish.class);
 		trackUnacknowledged.setAccessible(true);
 		trackUnacknowledged.invoke(client, token, new UnacknowledgedPublish("unacked/data",
-				("m" + index).getBytes(StandardCharsets.UTF_8), 1, false, true));
+				("m" + index).getBytes(StandardCharsets.UTF_8), 1, false, true, System.currentTimeMillis()));
 	}
 
 	private void acknowledged(IMqttDeliveryToken token) throws Exception {

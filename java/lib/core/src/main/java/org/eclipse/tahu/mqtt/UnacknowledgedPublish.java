@@ -26,11 +26,6 @@ public final class UnacknowledgedPublish {
 	private final boolean sent;
 	private final long publishedTime;
 
-	/** As the other constructor, published now. */
-	public UnacknowledgedPublish(String topic, byte[] payload, int qos, boolean retained, boolean sent) {
-		this(topic, payload, qos, retained, sent, System.currentTimeMillis());
-	}
-
 	/**
 	 * @param publishedTime when the application published the message, in milliseconds since the epoch
 	 */

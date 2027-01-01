@@ -17,8 +17,8 @@ import java.util.List;
 
 /**
  * Receives the messages a {@link TahuClient} published above QoS 0 that were still unacknowledged when their
- * connection ended, so the application can store them or publish them again: the ones that had been sent, and the
- * ones still waiting in the publish buffer. Without one those messages are lost: a TahuClient builds a new MQTT client
+ * connection ended, so the application can hand them on to be stored or published again: the ones that had been
+ * sent, and the ones still waiting in the publish buffer. Without one those messages are lost: a TahuClient builds a new MQTT client
  * for every connection, which knows nothing of what the old one sent, and it never sends on one connection what was
  * queued for another.
  *
@@ -40,12 +40,14 @@ public interface UnacknowledgedPublishCallback {
 	 * it twice, at QoS 2 as well, because it goes out as a new message and not as a retransmission. A QoS 2 message
 	 * the MQTT Server has confirmed receiving, but whose exchange was not finished, is among them.
 	 *
-	 * A message carries no record of when it was first published, and the next connection may be made long after. An
-	 * application should not publish a command or a write again unless it is still wanted by then.
+	 * The next connection may be made long after a message was published;
+	 * {@link UnacknowledgedPublish#getPublishedTime()} says when that was. An application should not publish a command
+	 * or a write again unless it is still wanted by then.
 	 *
 	 * Called on the thread that ended the connection, which may be one of the MQTT client's own. A client makes these
-	 * calls one at a time, never on two threads at once. An implementation must not block, and must not publish on,
-	 * connect or disconnect this client from within the call.
+	 * calls one at a time, never on two threads at once, and the client's next connect waits for a call to return. An
+	 * implementation must not block, and must not publish on, connect or disconnect this client from within the call:
+	 * it should only take the messages, and leave storing or publishing them to a thread of its own.
 	 *
 	 * @param mqttServerName the MQTT Server name
 	 * @param mqttServerUrl the MQTT Server URL
